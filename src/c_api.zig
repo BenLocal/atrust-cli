@@ -1,0 +1,346 @@
+const std = @import("std");
+pub const c = std.c;
+
+const SigHandler = ?*const fn (c_int) callconv(.c) void;
+extern "c" fn time(tloc: ?*i64) i64;
+extern "c" fn signal(signum: c_int, handler: SigHandler) SigHandler;
+extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
+
+pub const RTLD_NOW_GLOBAL: c.RTLD = .{ .NOW = true, .GLOBAL = true };
+
+pub const Mutex = struct {
+    raw: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
+
+    pub fn init() Mutex {
+        return .{};
+    }
+
+    pub fn lock(self: *Mutex) void {
+        _ = c.pthread_mutex_lock(&self.raw);
+    }
+
+    pub fn unlock(self: *Mutex) void {
+        _ = c.pthread_mutex_unlock(&self.raw);
+    }
+
+    pub fn deinit(self: *Mutex) void {
+        _ = c.pthread_mutex_destroy(&self.raw);
+    }
+};
+
+pub fn ignoreSigpipe() void {
+    const sig_ign: SigHandler = @ptrFromInt(1);
+    _ = signal(@intCast(@backingInt(c.SIG.PIPE)), sig_ign);
+}
+
+pub fn installSignalHandler(sig: c.SIG, handler: *const fn (c_int) callconv(.c) void) void {
+    _ = signal(@intCast(@backingInt(sig)), handler);
+}
+
+pub fn unixTimestamp() i64 {
+    return time(null);
+}
+
+pub fn sleepMs(ms: u32) void {
+    var ts: c.timespec = .{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    while (c.nanosleep(&ts, &ts) == -1 and errnoVal() == @backingInt(c.E.INTR)) {}
+}
+
+pub fn errnoVal() c_int {
+    return c._errno().*;
+}
+
+pub fn closeFd(fd: c_int) void {
+    if (fd >= 0) {
+        _ = c.close(fd);
+    }
+}
+
+pub fn setNonBlocking(fd: c_int, enabled: bool) void {
+    const flags = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return;
+    const nonblock_bit: c_int = @bitCast(c.O{ .NONBLOCK = true });
+    const next = if (enabled) (flags | nonblock_bit) else (flags & ~nonblock_bit);
+    _ = c.fcntl(fd, c.F.SETFL, next);
+}
+
+pub fn setCloexec(fd: c_int) void {
+    const flags = c.fcntl(fd, c.F.GETFD, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = c.fcntl(fd, c.F.SETFD, flags | c.FD_CLOEXEC);
+    }
+}
+
+pub fn setSocketTimeouts(fd: c_int, timeout_ms: i32) void {
+    var tv: c.timeval = .{
+        .sec = @intCast(@divTrunc(timeout_ms, 1000)),
+        .usec = @intCast(@mod(timeout_ms, 1000) * 1000),
+    };
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &tv, @sizeOf(c.timeval));
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &tv, @sizeOf(c.timeval));
+}
+
+pub const NetError = error{
+    ResolveFailed,
+    SocketFailed,
+    BindFailed,
+    ListenFailed,
+    ConnectFailed,
+    ReadFailed,
+    WriteFailed,
+    UnexpectedEof,
+    Timeout,
+};
+
+pub fn listenTcp(host: []const u8, port: u16) NetError!c_int {
+    var host_buf: [256]u8 = undefined;
+    if (host.len >= host_buf.len) return error.ResolveFailed;
+    @memcpy(host_buf[0..host.len], host);
+    host_buf[host.len] = 0;
+    const host_z: [*:0]const u8 = host_buf[0..host.len :0];
+
+    var port_buf: [16]u8 = undefined;
+    const port_str = std.fmt.bufPrint(&port_buf, "{d}\x00", .{port}) catch return error.ResolveFailed;
+    const port_z: [*:0]const u8 = port_str[0 .. port_str.len - 1 :0];
+
+    var hints: c.addrinfo = std.mem.zeroes(c.addrinfo);
+    hints.family = c.AF.UNSPEC;
+    hints.socktype = c.SOCK.STREAM;
+    hints.flags = .{ .PASSIVE = true };
+
+    var res: ?*c.addrinfo = null;
+    if (@backingInt(c.getaddrinfo(host_z, port_z, &hints, &res)) != 0 or res == null) {
+        return error.ResolveFailed;
+    }
+    defer c.freeaddrinfo(res.?);
+
+    var cur = res;
+    while (cur) |ai| : (cur = ai.next) {
+        const fd = c.socket(@intCast(ai.family), @intCast(ai.socktype), @intCast(ai.protocol));
+        if (fd < 0) continue;
+        setCloexec(fd);
+
+        var yes: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &yes, @sizeOf(c_int));
+
+        if (c.bind(fd, ai.addr, ai.addrlen) == 0) {
+            if (c.listen(fd, 128) == 0) {
+                return fd;
+            }
+            closeFd(fd);
+            return error.ListenFailed;
+        }
+        closeFd(fd);
+    }
+    return error.BindFailed;
+}
+
+pub fn connectTcp(host: []const u8, port: u16, timeout_ms: i32) NetError!c_int {
+    var host_buf: [512]u8 = undefined;
+    if (host.len == 0 or host.len >= host_buf.len) return error.ResolveFailed;
+    @memcpy(host_buf[0..host.len], host);
+    host_buf[host.len] = 0;
+    const host_z: [*:0]const u8 = host_buf[0..host.len :0];
+
+    var port_buf: [16]u8 = undefined;
+    const port_str = std.fmt.bufPrint(&port_buf, "{d}\x00", .{port}) catch return error.ResolveFailed;
+    const port_z: [*:0]const u8 = port_str[0 .. port_str.len - 1 :0];
+
+    var hints: c.addrinfo = std.mem.zeroes(c.addrinfo);
+    hints.family = c.AF.UNSPEC;
+    hints.socktype = c.SOCK.STREAM;
+
+    var res: ?*c.addrinfo = null;
+    if (@backingInt(c.getaddrinfo(host_z, port_z, &hints, &res)) != 0 or res == null) {
+        return error.ResolveFailed;
+    }
+    defer c.freeaddrinfo(res.?);
+
+    var cur = res;
+    while (cur) |ai| : (cur = ai.next) {
+        const addr_ptr = ai.addr orelse continue;
+        const fd = c.socket(@intCast(ai.family), @intCast(ai.socktype), @intCast(ai.protocol));
+        if (fd < 0) continue;
+        setCloexec(fd);
+        setNonBlocking(fd, true);
+
+        const rc = c.connect(fd, addr_ptr, ai.addrlen);
+        if (rc == 0) {
+            setNonBlocking(fd, false);
+            return fd;
+        }
+        if (errnoVal() == @backingInt(c.E.INPROGRESS)) {
+            var pfd = [_]c.pollfd{.{
+                .fd = fd,
+                .events = c.POLL.OUT,
+                .revents = 0,
+            }};
+            const prc = c.poll(&pfd, 1, timeout_ms);
+            if (prc > 0) {
+                var so_err: c_int = 0;
+                var len: c.socklen_t = @sizeOf(c_int);
+                if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &so_err, &len) == 0 and so_err == 0) {
+                    setNonBlocking(fd, false);
+                    return fd;
+                }
+            }
+        }
+        closeFd(fd);
+    }
+    return error.ConnectFailed;
+}
+
+pub fn connectIpv4Bytes(ip4: [4]u8, port: u16, timeout_ms: i32) NetError!c_int {
+    var addr: c.sockaddr.in = .{
+        .family = c.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = @bitCast(ip4),
+    };
+    return connectSockaddr(@ptrCast(&addr), @sizeOf(c.sockaddr.in), c.AF.INET, timeout_ms);
+}
+
+pub fn connectIpv6Bytes(ip6: [16]u8, port: u16, timeout_ms: i32) NetError!c_int {
+    var addr: c.sockaddr.in6 = .{
+        .family = c.AF.INET6,
+        .port = std.mem.nativeToBig(u16, port),
+        .flowinfo = 0,
+        .addr = ip6,
+        .scope_id = 0,
+    };
+    return connectSockaddr(@ptrCast(&addr), @sizeOf(c.sockaddr.in6), c.AF.INET6, timeout_ms);
+}
+
+fn connectSockaddr(sa: *const c.sockaddr, salen: c.socklen_t, family: u32, timeout_ms: i32) NetError!c_int {
+    const fd = c.socket(family, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    setCloexec(fd);
+    setNonBlocking(fd, true);
+
+    const rc = c.connect(fd, sa, salen);
+    if (rc == 0) {
+        setNonBlocking(fd, false);
+        return fd;
+    }
+    if (errnoVal() == @backingInt(c.E.INPROGRESS)) {
+        var pfd = [_]c.pollfd{.{
+            .fd = fd,
+            .events = c.POLL.OUT,
+            .revents = 0,
+        }};
+        const prc = c.poll(&pfd, 1, timeout_ms);
+        if (prc > 0) {
+            var so_err: c_int = 0;
+            var len: c.socklen_t = @sizeOf(c_int);
+            if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &so_err, &len) == 0 and so_err == 0) {
+                setNonBlocking(fd, false);
+                return fd;
+            }
+        }
+    }
+    closeFd(fd);
+    return error.ConnectFailed;
+}
+
+pub fn acceptClient(listen_fd: c_int) ?c_int {
+    while (true) {
+        const client_fd = c.accept(listen_fd, null, null);
+        if (client_fd >= 0) {
+            setCloexec(client_fd);
+            return client_fd;
+        }
+        const err = errnoVal();
+        if (err == @backingInt(c.E.INTR)) continue;
+        return null;
+    }
+}
+
+pub fn writeAll(fd: c_int, data: []const u8) NetError!void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const n = c.send(fd, data.ptr + sent, data.len - sent, c.MSG.NOSIGNAL);
+        if (n < 0) {
+            const err = errnoVal();
+            if (err == @backingInt(c.E.INTR)) continue;
+            return error.WriteFailed;
+        }
+        if (n == 0) return error.WriteFailed;
+        sent += @intCast(n);
+    }
+}
+
+pub fn readSome(fd: c_int, buf: []u8) NetError!usize {
+    while (true) {
+        const n = c.recv(fd, buf.ptr, buf.len, 0);
+        if (n < 0) {
+            const err = errnoVal();
+            if (err == @backingInt(c.E.INTR)) continue;
+            if (err == @backingInt(c.E.AGAIN)) return error.Timeout;
+            return error.ReadFailed;
+        }
+        return @intCast(n);
+    }
+}
+
+pub fn readExact(fd: c_int, buf: []u8) NetError!void {
+    var offset: usize = 0;
+    while (offset < buf.len) {
+        const n = try readSome(fd, buf[offset..]);
+        if (n == 0) return error.UnexpectedEof;
+        offset += n;
+    }
+}
+
+pub fn writeOut(bytes: []const u8) void {
+    writeFdAll(1, bytes);
+}
+
+pub fn writeErr(bytes: []const u8) void {
+    writeFdAll(2, bytes);
+}
+
+fn writeFdAll(fd: c_int, bytes: []const u8) void {
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        const n = c.write(fd, bytes.ptr + sent, bytes.len - sent);
+        if (n <= 0) break;
+        sent += @intCast(n);
+    }
+}
+
+pub fn printOut(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.allocPrint(allocator, fmt, args) catch return;
+    defer allocator.free(s);
+    writeOut(s);
+}
+
+pub fn printErr(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.allocPrint(allocator, fmt, args) catch return;
+    defer allocator.free(s);
+    writeErr(s);
+}
+
+/// Fills `buf` with cryptographically strong non-zero random bytes (for PKCS#1 v1.5 padding).
+pub fn fillRandomNonZero(buf: []u8) error{RandomFailed}!void {
+    var tmp: [256]u8 = undefined;
+    var i: usize = 0;
+    while (i < buf.len) {
+        const want = @min(tmp.len, buf.len - i);
+        const rc = getrandom(&tmp, want, 0);
+        if (rc < 0) {
+            if (errnoVal() == @backingInt(c.E.INTR)) continue;
+            return error.RandomFailed;
+        }
+        if (rc == 0) return error.RandomFailed;
+        const n: usize = @intCast(rc);
+        for (tmp[0..n]) |b| {
+            if (b != 0) {
+                buf[i] = b;
+                i += 1;
+                if (i == buf.len) break;
+            }
+        }
+    }
+}

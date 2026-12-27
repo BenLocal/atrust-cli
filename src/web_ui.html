@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>aTrust CLI 控制台</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 24px auto;
+      padding: 0 16px 40px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .title {
+      font-size: 22px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .badge {
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      background: #1e293b;
+      border: 1px solid var(--border);
+    }
+    .badge.connected { background: rgba(34,197,94,.16); color: #86efac; border-color: rgba(34,197,94,.4); }
+    .badge.warn { background: rgba(245,158,11,.16); color: #fcd34d; border-color: rgba(245,158,11,.5); }
+    .badge.err { background: rgba(239,68,68,.16); color: #fca5a5; border-color: rgba(239,68,68,.4); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card.highlight {
+      border-color: var(--warn);
+      box-shadow: 0 0 0 1px rgba(245,158,11,.25);
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 16px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin: 8px 0 4px;
+    }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: var(--text);
+      font-size: 14px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 12px;
+      flex-wrap: wrap;
+    }
+    button {
+      border: 0;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--accent);
+      color: #082f49;
+    }
+    button.secondary {
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid #334155;
+    }
+    button.danger {
+      background: #7f1d1d;
+      color: #fecaca;
+    }
+    .kv {
+      font-size: 13px;
+      color: var(--muted);
+      margin: 4px 0;
+    }
+    .kv strong { color: var(--text); }
+    pre {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 12px;
+      overflow-x: auto;
+      margin: 8px 0 0;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .captcha-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 8px 0;
+    }
+    .captcha-box img {
+      height: 46px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #0f172a;
+    }
+    .hidden { display: none; }
+    .banner {
+      margin-bottom: 16px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    iframe.vnc {
+      width: 100%;
+      height: 460px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-top: 10px;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1 class="title">aTrust / EasyConnect CLI 控制台</h1>
+      <div class="kv">后端: <strong id="backendName">-</strong> · 组件: <strong id="cssdkVersion">-</strong> · 模式: <strong id="sdkMode">-</strong></div>
+    </div>
+    <span id="stageBadge" class="badge">加载中...</span>
+  </div>
+
+  <div id="tokenBanner" class="banner hidden">
+    <span>此控制台启用了访问令牌（<code>--web-token</code>）：</span>
+    <div class="row" style="margin-top:6px;">
+      <input id="webTokenInput" type="password" placeholder="输入 X-Auth-Token" style="max-width:280px;">
+      <button onclick="saveToken()">保存令牌</button>
+    </div>
+  </div>
+
+  <div id="messageBanner" class="banner">状态信息：<strong id="statusMessage">-</strong></div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. 登录与隧道状态</h2>
+      <div class="kv">当前状态：<strong id="stageText">-</strong>（user=<span id="userStatus">0</span>, tunnel=<span id="tunnelStatus">0</span>）</div>
+      <label>门户地址 (Server URL)</label>
+      <input id="serverInput" type="text" placeholder="https://vpn.example.com">
+      <label>用户名 (Username)</label>
+      <input id="userInput" type="text" placeholder="zhangsan">
+      <label>密码 (Password)</label>
+      <input id="passInput" type="password" placeholder="输入密码">
+      <label style="display:flex;align-items:center;gap:6px;margin-top:10px;">
+        <input id="skipSecInput" type="checkbox" style="width:auto;">
+        <span>跳过辅助认证（仅部分服务端策略允许）</span>
+      </label>
+      <div class="row">
+        <button onclick="doLogin()">登录 / 重连</button>
+        <button class="secondary" onclick="refreshStatus()">刷新状态</button>
+        <button class="danger" onclick="doLogout()">注销断开</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. 代理接入信息（仅隧道连通后放行）</h2>
+      <div class="kv">SOCKS5：<strong id="socksAddr">-</strong>（建议用 <code>socks5h://</code> 走容器内 DNS）</div>
+      <div class="kv">HTTP/HTTPS：<strong id="httpAddr">-</strong></div>
+      <div class="kv">放行状态：<strong id="proxyReady">-</strong></div>
+      <pre id="envSnippet">export ALL_PROXY=socks5h://127.0.0.1:1080</pre>
+      <div class="row">
+        <button class="secondary" onclick="copyEnv()">复制环境变量</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="captchaCard" class="card highlight hidden" style="margin-top:16px;">
+    <h2>需要图形验证码（Captcha）</h2>
+    <div class="captcha-box">
+      <img id="captchaImg" alt="图形验证码" class="hidden">
+      <button class="secondary" onclick="fetchCaptcha()">获取 / 刷新图片</button>
+    </div>
+    <pre id="captchaRaw" class="hidden"></pre>
+    <div class="row">
+      <input id="captchaInput" type="text" placeholder="输入图中验证码" style="max-width:220px;">
+      <button onclick="verifyCaptcha()">提交图形验证码</button>
+    </div>
+  </div>
+
+  <div id="smsCard" class="card highlight hidden" style="margin-top:16px;">
+    <h2>需要手机短信验证码（SMS）</h2>
+    <div class="kv">绑定手机：<strong id="phoneHint">请先发送短信验证码</strong></div>
+    <div class="row">
+      <button class="secondary" onclick="sendSms()">发送 / 重发短信验证码</button>
+      <input id="smsInput" type="text" placeholder="输入短信验证码" style="max-width:200px;">
+      <button onclick="verifySms()">提交短信登录</button>
+    </div>
+  </div>
+
+  <div id="totpCard" class="card highlight hidden" style="margin-top:16px;">
+    <h2>需要动态口令（6 位 TOTP）</h2>
+    <div class="row">
+      <input id="totpInput" type="text" placeholder="输入 6 位动态口令" style="max-width:200px;">
+      <button onclick="verifyTotp()">提交 TOTP</button>
+    </div>
+  </div>
+
+  <div id="radiusCard" class="card highlight hidden" style="margin-top:16px;">
+    <h2>需要 Radius 令牌</h2>
+    <div class="row">
+      <input id="radiusInput" type="text" placeholder="输入 Radius 口令" style="max-width:240px;">
+      <button onclick="verifyRadius()">提交 Radius</button>
+    </div>
+  </div>
+
+  <div id="humanCard" class="card highlight hidden" style="margin-top:16px;">
+    <h2>需要人工交互（Web SSO / 扫码 / 复杂弹窗）</h2>
+    <div class="kv">当前策略需要浏览器或托盘窗口完成验证。</div>
+    <div class="row">
+      <a id="novncLink" href="#" target="_blank" style="color:#38bdf8;">打开 noVNC 交互画面</a>
+      <button class="secondary" onclick="toggleNovnc()">在当前页展开/收起画面</button>
+    </div>
+    <iframe id="novncFrame" class="vnc hidden"></iframe>
+  </div>
+
+  <div class="card" style="margin-top:16px;">
+    <h2>运行日志</h2>
+    <pre id="logsBox">等待日志...</pre>
+  </div>
+</div>
+
+<script>
+let initialPrefilled = false;
+
+function getToken() { return localStorage.getItem('atrust_web_token') || ''; }
+function saveToken() {
+  localStorage.setItem('atrust_web_token', document.getElementById('webTokenInput').value.trim());
+  refreshStatus();
+}
+
+async function api(path, method = 'GET', body = null) {
+  const headers = {};
+  const tok = getToken();
+  if (tok) headers['X-Auth-Token'] = tok;
+  if (body !== null) headers['Content-Type'] = 'application/json';
+  const resp = await fetch(path, {
+    method,
+    headers,
+    body: body !== null ? JSON.stringify(body) : null,
+  });
+  if (resp.status === 401) {
+    document.getElementById('tokenBanner').classList.remove('hidden');
+    throw new Error('Unauthorized (missing or invalid --web-token)');
+  }
+  const data = await resp.json();
+  if (!resp.ok) {
+    const msg = data && data.error ? data.error : `HTTP ${resp.status}`;
+    document.getElementById('statusMessage').textContent = msg;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function render(s) {
+  const badge = document.getElementById('stageBadge');
+  badge.textContent = s.stage;
+  badge.className = 'badge ' + (
+    s.connected ? 'connected' :
+    (s.stage === 'error' ? 'err' : (s.stage.startsWith('need_') ? 'warn' : ''))
+  );
+  document.getElementById('backendName').textContent = s.backend === 'easyconnect' ? 'EasyConnect' : 'aTrust';
+  document.getElementById('cssdkVersion').textContent = s.cssdk_version || '-';
+  document.getElementById('sdkMode').textContent = s.mock_sdk
+    ? 'MOCK (--mock-sdk)'
+    : (s.backend === 'easyconnect' ? 'REAL ECAgent HTTPS' : 'REAL libaTrustSDK.so');
+  document.getElementById('stageText').textContent = s.stage;
+  document.getElementById('userStatus').textContent = s.user_status;
+  document.getElementById('tunnelStatus').textContent = s.tunnel_status;
+  document.getElementById('statusMessage').textContent = s.message || '-';
+  document.getElementById('socksAddr').textContent = s.socks5_proxy;
+  document.getElementById('httpAddr').textContent = s.http_proxy;
+  document.getElementById('proxyReady').textContent = s.proxy_ready ? '已放行' : '未就绪（等待隧道连通）';
+
+  if (!initialPrefilled) {
+    const srvEl = document.getElementById('serverInput');
+    if (!srvEl.value && s.server) srvEl.value = s.server;
+    const userEl = document.getElementById('userInput');
+    if (!userEl.value && s.username) userEl.value = s.username;
+    initialPrefilled = true;
+  }
+
+  document.getElementById('envSnippet').textContent =
+    `export ALL_PROXY=socks5h://${s.socks5_proxy}\n` +
+    `export HTTP_PROXY=http://${s.http_proxy}\n` +
+    `export HTTPS_PROXY=http://${s.http_proxy}`;
+
+  const toggle = (id, show) => document.getElementById(id).classList.toggle('hidden', !show);
+  toggle('captchaCard', s.stage === 'need_captcha');
+  toggle('smsCard', s.stage === 'need_sms');
+  toggle('totpCard', s.stage === 'need_totp');
+  toggle('radiusCard', s.stage === 'need_radius');
+  toggle('humanCard', s.stage === 'need_human');
+
+  document.getElementById('phoneHint').textContent = s.phone_hint || '请点击“发送短信验证码”';
+
+  const img = document.getElementById('captchaImg');
+  const raw = document.getElementById('captchaRaw');
+  if (s.captcha_b64 && s.captcha_mime && s.captcha_mime.startsWith('image/')) {
+    img.src = `data:${s.captcha_mime};base64,${s.captcha_b64}`;
+    img.classList.remove('hidden');
+    raw.classList.add('hidden');
+  } else if (s.captcha_b64) {
+    img.classList.add('hidden');
+    raw.textContent = s.captcha_b64;
+    raw.classList.remove('hidden');
+  } else {
+    img.classList.add('hidden');
+    raw.classList.add('hidden');
+  }
+
+  if (s.novnc_url) {
+    document.getElementById('novncLink').href = s.novnc_url;
+  }
+  document.getElementById('logsBox').textContent = (s.logs || []).join('\n') || '暂无日志';
+}
+
+async function refreshStatus() {
+  try { render(await api('/api/status')); } catch (e) { console.error(e); }
+}
+async function doLogin() {
+  render(await api('/api/login', 'POST', {
+    server: document.getElementById('serverInput').value.trim(),
+    username: document.getElementById('userInput').value.trim(),
+    password: document.getElementById('passInput').value,
+    skip_secondary: document.getElementById('skipSecInput').checked,
+  }));
+}
+async function doLogout() { render(await api('/api/logout', 'POST', {})); }
+async function fetchCaptcha() { render(await api('/api/captcha/fetch', 'POST', {})); }
+async function verifyCaptcha() {
+  render(await api('/api/captcha/verify', 'POST', { code: document.getElementById('captchaInput').value.trim() }));
+}
+async function sendSms() { render(await api('/api/sms/send', 'POST', {})); }
+async function verifySms() {
+  render(await api('/api/sms/verify', 'POST', { code: document.getElementById('smsInput').value.trim() }));
+}
+async function verifyTotp() {
+  render(await api('/api/totp/verify', 'POST', { token: document.getElementById('totpInput').value.trim() }));
+}
+async function verifyRadius() {
+  render(await api('/api/radius/verify', 'POST', { token: document.getElementById('radiusInput').value.trim() }));
+}
+function copyEnv() {
+  navigator.clipboard?.writeText(document.getElementById('envSnippet').textContent);
+}
+function toggleNovnc() {
+  const f = document.getElementById('novncFrame');
+  const url = document.getElementById('novncLink').href;
+  f.classList.toggle('hidden');
+  if (!f.classList.contains('hidden') && url && url !== '#') f.src = url;
+}
+
+refreshStatus();
+setInterval(refreshStatus, 2000);
+</script>
+</body>
+</html>

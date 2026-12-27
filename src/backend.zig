@@ -1,0 +1,151 @@
+const std = @import("std");
+const sdk_mod = @import("sdk.zig");
+const ec_mod = @import("easyconnect.zig");
+
+pub const BackendKind = enum {
+    atrust,
+    easyconnect,
+
+    pub fn fromName(s: []const u8) ?BackendKind {
+        if (std.ascii.eqlIgnoreCase(s, "atrust")) return .atrust;
+        if (std.ascii.eqlIgnoreCase(s, "easyconnect") or std.ascii.eqlIgnoreCase(s, "ec")) return .easyconnect;
+        return null;
+    }
+
+    pub fn name(self: BackendKind) []const u8 {
+        return switch (self) {
+            .atrust => "atrust",
+            .easyconnect => "easyconnect",
+        };
+    }
+};
+
+pub const Backend = union(enum) {
+    atrust: sdk_mod.Sdk,
+    easyconnect: ec_mod.EasyConnect,
+
+    pub fn init(
+        kind_val: BackendKind,
+        mock: bool,
+        sdk_path: []const u8,
+        ecagent_port: u16,
+        allocator: std.mem.Allocator,
+    ) !Backend {
+        return switch (kind_val) {
+            .atrust => .{
+                .atrust = if (mock)
+                    sdk_mod.Sdk.initMock()
+                else
+                    try sdk_mod.Sdk.initReal(sdk_path, allocator),
+            },
+            .easyconnect => .{
+                .easyconnect = if (mock)
+                    ec_mod.EasyConnect.initMock()
+                else
+                    try ec_mod.EasyConnect.initReal(ecagent_port),
+            },
+        };
+    }
+
+    pub fn deinit(self: *Backend, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .atrust => |*s| s.deinit(allocator),
+            .easyconnect => |*e| e.deinit(allocator),
+        }
+    }
+
+    pub fn kind(self: *const Backend) BackendKind {
+        return switch (self.*) {
+            .atrust => .atrust,
+            .easyconnect => .easyconnect,
+        };
+    }
+
+    pub fn kindName(self: *const Backend) []const u8 {
+        return self.kind().name();
+    }
+
+    pub fn isMock(self: *const Backend) bool {
+        return switch (self.*) {
+            .atrust => |*s| s.isMock(),
+            .easyconnect => |*e| e.isMock(),
+        };
+    }
+
+    pub fn version(self: *const Backend, allocator: std.mem.Allocator) ![]u8 {
+        return switch (self.*) {
+            .atrust => |*s| try s.cssdkVersion(allocator),
+            .easyconnect => |*e| try e.version(allocator),
+        };
+    }
+
+    pub fn queryStatus(self: *Backend, allocator: std.mem.Allocator, server: []const u8) !sdk_mod.StatusSnapshot {
+        return switch (self.*) {
+            .atrust => |*s| try s.queryStatus(allocator, server),
+            .easyconnect => |*e| try e.queryStatus(allocator, server),
+        };
+    }
+
+    pub fn loginByPwd(
+        self: *Backend,
+        allocator: std.mem.Allocator,
+        server: []const u8,
+        username: []const u8,
+        password: []const u8,
+        skip_secondary: bool,
+    ) !sdk_mod.LoginResult {
+        return switch (self.*) {
+            .atrust => |*s| try s.loginByPwd(allocator, server, username, password, skip_secondary),
+            .easyconnect => |*e| try e.loginByPwd(allocator, server, username, password, skip_secondary),
+        };
+    }
+
+    pub fn fetchSms(self: *Backend, allocator: std.mem.Allocator) !sdk_mod.SmsFetchResult {
+        return switch (self.*) {
+            .atrust => |*s| try s.fetchSms(allocator),
+            .easyconnect => |*e| try e.fetchSms(allocator),
+        };
+    }
+
+    pub fn loginBySms(self: *Backend, allocator: std.mem.Allocator, code: []const u8) !sdk_mod.LoginResult {
+        return switch (self.*) {
+            .atrust => |*s| try s.loginBySms(allocator, code),
+            .easyconnect => |*e| try e.loginBySms(allocator, code),
+        };
+    }
+
+    pub fn loginByTotp(self: *Backend, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+        return switch (self.*) {
+            .atrust => |*s| try s.loginByTotp(allocator, token),
+            .easyconnect => |*e| try e.loginByTotp(allocator, token),
+        };
+    }
+
+    pub fn loginByRadius(self: *Backend, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+        return switch (self.*) {
+            .atrust => |*s| try s.loginByRadius(allocator, token),
+            .easyconnect => |*e| try e.loginByRadius(allocator, token),
+        };
+    }
+
+    pub fn fetchCaptcha(self: *Backend, allocator: std.mem.Allocator, server: []const u8) !sdk_mod.CaptchaFetchResult {
+        return switch (self.*) {
+            .atrust => |*s| try s.fetchCaptcha(allocator, server),
+            .easyconnect => |*e| try e.fetchCaptcha(allocator, server),
+        };
+    }
+
+    pub fn checkCaptcha(self: *Backend, allocator: std.mem.Allocator, code: []const u8) !sdk_mod.LoginResult {
+        return switch (self.*) {
+            .atrust => |*s| try s.checkCaptcha(allocator, code),
+            .easyconnect => |*e| try e.checkCaptcha(allocator, code),
+        };
+    }
+
+    pub fn logout(self: *Backend, allocator: std.mem.Allocator) i32 {
+        return switch (self.*) {
+            .atrust => |*s| s.logout(),
+            .easyconnect => |*e| e.logout(allocator),
+        };
+    }
+};

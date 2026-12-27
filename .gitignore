@@ -1,4 +1,9 @@
-.zig-cache/
 zig-out/
+.zig-cache/
 zig-pkg/
 *.o
+.env
+*.deb
+atrust-runtime/
+*.log
+*.tmp
