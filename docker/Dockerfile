@@ -135,13 +135,13 @@ RUN chmod +x /usr/local/bin/atrust-cli /usr/local/bin/atrust-entrypoint.sh
 RUN sh -c 'set -e; for f in /opt/packages/*.deb; do [ -e "$f" ] || continue; dpkg -i "$f" || (apt-get update && apt-get install -f -y && rm -rf /var/lib/apt/lists/*); done'
 
 ENV ATRUST_BACKEND=atrust \
+    ATRUST_CORE_PORT=54630 \
     ATRUST_WEB_LISTEN=0.0.0.0 \
     ATRUST_WEB_PORT=8080 \
     ATRUST_SOCKS_LISTEN=0.0.0.0 \
     ATRUST_SOCKS_PORT=1080 \
     ATRUST_HTTP_PROXY_LISTEN=0.0.0.0 \
-    ATRUST_HTTP_PROXY_PORT=8118 \
-    ATRUST_SDK_PATH=/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so
+    ATRUST_HTTP_PROXY_PORT=8118
 
 EXPOSE 8080 1080 8118 6080
 

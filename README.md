@@ -2,14 +2,14 @@
 
 基于 **Zig (0.17.1)** 实现的深信服 aTrust / EasyConnect 无头 CLI、Web 认证控制台与 SOCKS5 / HTTP 代理工具。
 核心思路：**不打包专有闭源 `.deb` 或 `.so`**，支持通过 `--backend` 切换两种底层协议栈：
-- `atrust`（默认）：运行时 `dlopen` / `dlsym` 动态加载官方 `libaTrustSDK.so`。
-- `easyconnect`（路线 B）：直连门户 `/por/*.csp` 完成密码加密、图形验证码、短信与 TOTP 认证后，通过本地 `ECAgent` HTTPS API（`127.0.0.1:54530`）下发 `TWFID` 拉起 `svpnservice`/`CSClient` 隧道，**无需 `easyconn` 二进制或 VNC**。
+- `atrust`（默认）：直连门户 `/passport/v1/*` 完成密码加密、图形验证码、短信与 TOTP 认证后，通过本机 `aTrustCore` HTTPS API（`127.0.0.1:54630/v1/*`）下发 `sidTicket` 拉起隧道，**默认使用 Zig 原生 `std.crypto.tls.Client`（零 `.so` / OpenSSL 依赖）**。
+- `easyconnect`（路线 B）：直连门户 `/por/*.csp` 完成密码加密、图形验证码、短信与 TOTP 认证后，通过本地 `ECAgent` HTTPS API（`127.0.0.1:54530`）下发 `TWFID` 拉起 `svpnservice`/`CSClient` 隧道（遇到老旧静态 RSA `ECAgent` 时自动按需回退加载 `libssl`），**无需 `easyconn` 二进制或 VNC**。
 
 ---
 
 ## 功能特性
 
-- **双后端支持（`--backend atrust|easyconnect`）**：`atrust` 动态加载 `libaTrustSDK.so`；`easyconnect` 直连门户 `/por/*.csp` + 本地 `ECAgent`（`127.0.0.1:54530`），同样支持无头图形验证码、短信、TOTP 与 Radius 认证。
+- **双后端支持（`--backend atrust|easyconnect`）**：两个后端均采用纯 HTTPS 协议，分别对接 aTrust 门户 + `aTrustCore`（`127.0.0.1:54630`）与 EasyConnect 门户 `/por/*.csp` + `ECAgent`（`127.0.0.1:54530`），同样支持无头图形验证码、短信、TOTP 与 Radius 认证。
 - **Web 认证控制台（单页零外链）**：当登录遇到 **图形验证码 / 短信验证码 / TOTP 动态令牌 / Radius 认证 / 人工扫码或 SSO** 时，自动停在对应认证阶段，打开浏览器即可查看验证码图片、刷新/提交验证码或跳转可选 noVNC 画面。
 - **内置 SOCKS5 & HTTP/HTTPS CONNECT 代理**：默认开启 fail-closed 门禁——隧道未连通前拒绝转发（返回 SOCKS5 unreachable / HTTP `503`），认证通过后自动放行内网流量（支持 `socks5h://` 远程 DNS 解析）。
 - **完整 CLI 控制面**：支持 `serve`、`status`、`login`、`captcha`、`sms`、`totp`、`radius`、`logout`、`env`、`sdk-check` 等子命令。
@@ -63,12 +63,12 @@ zig build test
 
 编译产物位于 `zig-out/bin/atrust-cli`。
 
-### 2. 检查本机官方 SDK 符号（只读）
+### 2. 检查本机 `aTrustCore` / `ECAgent` 与 `libssl`（只读）
 
-如果本机已安装官方 Linux aTrust 客户端，可只读检测 `libaTrustSDK.so` 是否可加载及核心 C 符号是否完整（**不会修改当前登录会话**）：
+如果本机已安装官方 Linux aTrust 或 EasyConnect 客户端，可只读检测 `libssl` 加载与本机核心服务端口连通性（**不会修改当前登录会话**）：
 
 ```bash
-./zig-out/bin/atrust-cli sdk-check --backend atrust --sdk /usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so
+./zig-out/bin/atrust-cli sdk-check --backend atrust --core-port 54630
 ./zig-out/bin/atrust-cli sdk-check --backend easyconnect --ecagent-port 54530
 ```
 
@@ -181,16 +181,17 @@ ssh -o ProxyCommand="nc -X 5 -x 127.0.0.1:1080 %h %p" user@10.20.30.40
 | `serve [options]` | 启动守护进程（Web UI + API + SOCKS5 + HTTP 代理） |
 | `status [--json]` | 查询当前认证阶段、隧道与代理状态 |
 | `login --server <url> -u <user> -p <pass> [--wait]` | 触发登录（可选 `--wait` 轮询等待直到连通） |
-| `captcha [--fetch \| <code>]` | 拉取图形验证码图片元信息或提交验证码 |
+| `captcha [--fetch [--out <path>] \| <code>]` | 拉取图形验证码（可选保存到本地图片）或提交验证码 |
 | `sms [--send \| <code>]` | 发送短信验证码或提交收到的短信码 |
 | `totp <code>` | 提交 TOTP 动态口令 |
 | `radius <token>` | 提交 Radius 令牌 |
 | `logout` | 注销当前会话 |
 | `env` | 打印 `ALL_PROXY` / `HTTP_PROXY` / `HTTPS_PROXY` 导出命令 |
-| `sdk-check [--sdk <path>]` | 只读检查 `libaTrustSDK.so` 的 `dlopen` 与 C 导出符号 |
+| `sdk-check [--core-port <p>] [--ecagent-port <p>]` | 只读检查 `libssl` 与本机 `aTrustCore` / `ECAgent` 端口状态 |
 
 常用 `serve` 参数：
 - `--backend <atrust|easyconnect>`（或 `ATRUST_BACKEND`）：选择 VPN 后端（默认 `atrust`）。
+- `--core-port <port>`（或 `ATRUST_CORE_PORT`）：`atrust` 后端的 `aTrustCore` HTTPS 端口（默认 `54630`）。
 - `--ecagent-port <port>`（或 `ECAGENT_PORT`）：`easyconnect` 后端的 `ECAgent` HTTPS 端口（默认 `54530`，自动探测 `54530 + n*11`）。
 - `--web-token <secret>`（或 `ATRUST_WEB_TOKEN`）：要求 `/api/*` 请求携带 `X-Auth-Token` 或 `Authorization: Bearer`（注意：暴露到非回环网卡前务必配置）。
 - `--allow-proxy-without-vpn`：仅调试使用，允许在未连接 VPN 时也放行代理转发。

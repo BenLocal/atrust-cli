@@ -89,12 +89,14 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: benshi <807629978@qq.com>
-Depends: libc6 (>= 2.31), libssl3 | libssl1.1
+Depends: libc6 (>= 2.31)
+Recommends: libssl3 | libssl1.1
 Homepage: https://github.com/BenLocal/atrust-cli
 Description: Headless Sangfor aTrust and EasyConnect CLI, Web UI, and proxy
- Lightweight Zig daemon that dynamically loads libaTrustSDK.so (for aTrust)
- or talks directly to EasyConnect portals and local ECAgent, exposing a
- zero-dependency Web verification UI and fail-closed SOCKS5/HTTP proxies.
+ Lightweight Zig daemon that talks directly to Sangfor aTrust portals and
+ local aTrustCore (for aTrust) or EasyConnect portals and local ECAgent over
+ HTTPS, exposing a zero-dependency Web verification UI and fail-closed
+ SOCKS5/HTTP proxies.
 EOF
 chmod 0644 "$DEB_STAGE/DEBIAN/control"
 

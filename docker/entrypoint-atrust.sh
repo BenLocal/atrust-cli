@@ -31,11 +31,11 @@ install_deb_if_needed() {
     fi
 }
 
-SDK_PATH="${ATRUST_SDK_PATH:-/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so}"
-install_deb_if_needed "$SDK_PATH"
+CORE_MARKER="/usr/share/sangfor/aTrust/resources/bin/aTrustAgent"
+install_deb_if_needed "$CORE_MARKER"
 
-if [ ! -f "$SDK_PATH" ]; then
-    echo "[entrypoint] ERROR: libaTrustSDK.so not found at $SDK_PATH" >&2
+if [ ! -e "$CORE_MARKER" ]; then
+    echo "[entrypoint] ERROR: aTrustAgent not found at $CORE_MARKER" >&2
     echo "[entrypoint] Place your official Sangfor aTrust .deb into docker/packages/atrust/ or set ATRUST_MOCK_SDK=1 for local testing." >&2
     exit 1
 fi
@@ -78,11 +78,11 @@ if [ "${ATRUST_ENABLE_NOVNC:-0}" = "1" ]; then
     fi
 fi
 
-echo "[entrypoint] Checking SDK symbols..."
-/usr/local/bin/atrust-cli sdk-check --backend atrust --sdk "$SDK_PATH"
+echo "[entrypoint] Checking aTrustCore & libssl..."
+/usr/local/bin/atrust-cli sdk-check --backend atrust --core-port "${ATRUST_CORE_PORT:-54630}"
 
 echo "[entrypoint] Launching atrust-cli serve --backend atrust..."
-/usr/local/bin/atrust-cli serve --backend atrust --sdk "$SDK_PATH" "$@" &
+/usr/local/bin/atrust-cli serve --backend atrust --core-port "${ATRUST_CORE_PORT:-54630}" "$@" &
 MAIN_PID=$!
 PIDS+=("$MAIN_PID")
 

@@ -18,7 +18,7 @@ services:
       ATRUST_SOCKS_PORT: "1080"
       ATRUST_HTTP_PROXY_LISTEN: "0.0.0.0"
       ATRUST_HTTP_PROXY_PORT: "8118"
-      ATRUST_SDK_PATH: "/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so"
+      ATRUST_CORE_PORT: "${ATRUST_CORE_PORT:-54630}"
     ports:
       - "127.0.0.1:${ATRUST_WEB_PORT:-8080}:8080"
       - "127.0.0.1:${ATRUST_SOCKS_PORT:-1080}:1080"
