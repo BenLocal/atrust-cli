@@ -24,6 +24,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    var env_lookup = try EnvLookup.init(alloc, init.environ_map);
+    defer env_lookup.deinit(alloc);
+
     const cmd = args[1];
     const rest = args[2..];
 
@@ -31,25 +34,25 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         return;
     } else if (std.mem.eql(u8, cmd, "sdk-check")) {
-        try cmdSdkCheck(alloc, init.environ_map, rest);
+        try cmdSdkCheck(alloc, &env_lookup, rest);
     } else if (std.mem.eql(u8, cmd, "serve")) {
-        try cmdServe(alloc, init.environ_map, rest);
+        try cmdServe(alloc, &env_lookup, rest);
     } else if (std.mem.eql(u8, cmd, "status")) {
-        try cmdStatus(alloc, init.environ_map, rest);
+        try cmdStatus(alloc, &env_lookup, rest);
     } else if (std.mem.eql(u8, cmd, "login")) {
-        try cmdLogin(alloc, init.environ_map, rest);
+        try cmdLogin(alloc, &env_lookup, rest);
     } else if (std.mem.eql(u8, cmd, "logout")) {
-        try cmdLogout(alloc, init.environ_map, rest);
+        try cmdLogout(alloc, &env_lookup, rest);
     } else if (std.mem.eql(u8, cmd, "sms")) {
-        try cmdSms(alloc, init.environ_map, rest);
+        try cmdSms(alloc, &env_lookup, rest);
     } else if (std.mem.eql(u8, cmd, "totp")) {
-        try cmdCodeVerify(alloc, init.environ_map, rest, "/api/totp/verify", "token");
+        try cmdCodeVerify(alloc, &env_lookup, rest, "/api/totp/verify", "token");
     } else if (std.mem.eql(u8, cmd, "radius")) {
-        try cmdCodeVerify(alloc, init.environ_map, rest, "/api/radius/verify", "token");
+        try cmdCodeVerify(alloc, &env_lookup, rest, "/api/radius/verify", "token");
     } else if (std.mem.eql(u8, cmd, "captcha")) {
-        try cmdCaptcha(alloc, init.environ_map, rest);
+        try cmdCaptcha(alloc, &env_lookup, rest);
     } else if (std.mem.eql(u8, cmd, "env")) {
-        try cmdEnv(alloc, init.environ_map, rest);
+        try cmdEnv(alloc, &env_lookup, rest);
     } else {
         c_api.printErr(alloc, "Unknown command: {s}\n\n", .{cmd});
         printHelp();
@@ -57,16 +60,91 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn envOr(env: *const std.process.Environ.Map, key: []const u8, fallback: []const u8) []const u8 {
+const EnvLookup = struct {
+    process_env: ?*const std.process.Environ.Map,
+    dotenv: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    fn init(alloc: std.mem.Allocator, process_env: *const std.process.Environ.Map) !EnvLookup {
+        var res = EnvLookup{ .process_env = process_env };
+        const raw = c_api.readFileAlloc(alloc, ".env", 64 * 1024) catch return res;
+        defer {
+            @memset(raw, 0);
+            alloc.free(raw);
+        }
+        try res.parseInto(alloc, raw);
+        return res;
+    }
+
+    fn initFromSlice(alloc: std.mem.Allocator, process_env: ?*const std.process.Environ.Map, contents: []const u8) !EnvLookup {
+        var res = EnvLookup{ .process_env = process_env };
+        errdefer res.deinit(alloc);
+        try res.parseInto(alloc, contents);
+        return res;
+    }
+
+    fn parseInto(self: *EnvLookup, alloc: std.mem.Allocator, contents: []const u8) !void {
+        var lines = std.mem.splitScalar(u8, contents, '\n');
+        while (lines.next()) |raw_line| {
+            var line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            if (std.mem.startsWith(u8, line, "export ")) {
+                line = std.mem.trimStart(u8, line["export ".len..], " \t");
+            }
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            const key = std.mem.trim(u8, line[0..eq], " \t");
+            if (key.len == 0) continue;
+
+            var val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+            if (val.len >= 2 and ((val[0] == '"' and val[val.len - 1] == '"') or (val[0] == '\'' and val[val.len - 1] == '\''))) {
+                val = val[1 .. val.len - 1];
+            }
+
+            if (self.dotenv.fetchRemove(key)) |old| {
+                alloc.free(old.key);
+                @memset(old.value, 0);
+                alloc.free(old.value);
+            }
+            const key_copy = try alloc.dupe(u8, key);
+            errdefer alloc.free(key_copy);
+            const val_copy = try alloc.dupe(u8, val);
+            errdefer {
+                @memset(val_copy, 0);
+                alloc.free(val_copy);
+            }
+            try self.dotenv.put(alloc, key_copy, val_copy);
+        }
+    }
+
+    fn get(self: *const EnvLookup, key: []const u8) ?[]const u8 {
+        if (self.process_env) |penv| {
+            if (penv.get(key)) |v| {
+                if (v.len > 0) return v;
+            }
+        }
+        return self.dotenv.get(key);
+    }
+
+    fn deinit(self: *EnvLookup, alloc: std.mem.Allocator) void {
+        var it = self.dotenv.iterator();
+        while (it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            @memset(entry.value_ptr.*, 0);
+            alloc.free(entry.value_ptr.*);
+        }
+        self.dotenv.deinit(alloc);
+    }
+};
+
+fn envOr(env: *const EnvLookup, key: []const u8, fallback: []const u8) []const u8 {
     return env.get(key) orelse fallback;
 }
 
-fn envOrNull(env: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
+fn envOrNull(env: *const EnvLookup, key: []const u8) ?[]const u8 {
     const val = env.get(key) orelse return null;
     return if (val.len > 0) val else null;
 }
 
-fn parseBackendKindEnv(env: *const std.process.Environ.Map) backend_mod.BackendKind {
+fn parseBackendKindEnv(env: *const EnvLookup) backend_mod.BackendKind {
     if (env.get("ATRUST_BACKEND")) |v| {
         if (v.len > 0) {
             if (backend_mod.BackendKind.fromName(v)) |k| return k;
@@ -80,7 +158,7 @@ fn parseBackendKindEnv(env: *const std.process.Environ.Map) backend_mod.BackendK
     return .atrust;
 }
 
-fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var backend_kind = parseBackendKindEnv(env);
     var sdk_path = envOr(env, "ATRUST_SDK_PATH", sdk_mod.DEFAULT_SDK_PATH);
     var ecagent_port = std.fmt.parseInt(u16, envOr(env, "ECAGENT_PORT", "54530"), 10) catch ec_mod.DEFAULT_ECAGENT_PORT;
@@ -118,7 +196,7 @@ fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, ar
     c_api.printOut(alloc, "{s}\n", .{msg});
 }
 
-fn cmdServe(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var cfg: state_mod.Config = .{
         .backend = parseBackendKindEnv(env),
         .server = envOr(env, "ATRUST_SERVER", ""),
@@ -272,7 +350,7 @@ const StatusView = struct {
 };
 
 fn parseControlArgs(
-    env: *const std.process.Environ.Map,
+    env: *const EnvLookup,
     args: []const []const u8,
 ) struct { api_url: []const u8, token: ?[]const u8, idx: usize } {
     var api_url = envOr(env, "ATRUST_API", "http://127.0.0.1:8080");
@@ -292,7 +370,7 @@ fn parseControlArgs(
     return .{ .api_url = api_url, .token = token, .idx = i };
 }
 
-fn cmdStatus(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdStatus(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var api_url = envOr(env, "ATRUST_API", "http://127.0.0.1:8080");
     var token = envOrNull(env, "ATRUST_WEB_TOKEN");
     var raw_json = false;
@@ -327,7 +405,7 @@ fn cmdStatus(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args
     printReadableStatus(alloc, api_url, resp.body);
 }
 
-fn cmdLogin(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdLogin(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var api_url = envOr(env, "ATRUST_API", "http://127.0.0.1:8080");
     var token = envOrNull(env, "ATRUST_WEB_TOKEN");
     var server = envOr(env, "ATRUST_SERVER", "");
@@ -421,7 +499,7 @@ fn cmdLogin(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args:
     printReadableStatus(alloc, api_url, resp.body);
 }
 
-fn cmdLogout(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdLogout(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     const ctl = parseControlArgs(env, args);
     var resp = try cli_client.request(alloc, ctl.api_url, "POST", "/api/logout", "{}", ctl.token);
     defer resp.deinit(alloc);
@@ -432,7 +510,7 @@ fn cmdLogout(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args
     printReadableStatus(alloc, ctl.api_url, resp.body);
 }
 
-fn cmdSms(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdSms(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var api_url = envOr(env, "ATRUST_API", "http://127.0.0.1:8080");
     var token = envOrNull(env, "ATRUST_WEB_TOKEN");
     var send_only = false;
@@ -486,7 +564,7 @@ fn cmdSms(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: [
     printReadableStatus(alloc, api_url, resp.body);
 }
 
-fn cmdCaptcha(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdCaptcha(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var api_url = envOr(env, "ATRUST_API", "http://127.0.0.1:8080");
     var token = envOrNull(env, "ATRUST_WEB_TOKEN");
     var fetch_only = false;
@@ -542,7 +620,7 @@ fn cmdCaptcha(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, arg
 
 fn cmdCodeVerify(
     alloc: std.mem.Allocator,
-    env: *const std.process.Environ.Map,
+    env: *const EnvLookup,
     args: []const []const u8,
     endpoint: []const u8,
     field_name: []const u8,
@@ -593,7 +671,7 @@ fn cmdCodeVerify(
     printReadableStatus(alloc, api_url, resp.body);
 }
 
-fn cmdEnv(alloc: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdEnv(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     const ctl = parseControlArgs(env, args);
     var resp = try cli_client.request(alloc, ctl.api_url, "GET", "/api/status", null, ctl.token);
     defer resp.deinit(alloc);
@@ -671,6 +749,34 @@ fn printHelp() void {
         \\  --novnc-url <url>                Optional noVNC URL shown on need_human
         \\
     );
+}
+
+test "EnvLookup parses .env lines and preserves process env precedence" {
+    const alloc = std.testing.allocator;
+    var penv = std.process.Environ.Map.init(alloc);
+    defer penv.deinit();
+    try penv.put("ATRUST_BACKEND", "atrust");
+    try penv.put("ATRUST_EMPTY", "");
+
+    const content =
+        "# comment\n" ++
+        "  \n" ++
+        "ATRUST_BACKEND=easyconnect\n" ++
+        "export ATRUST_SERVER=\"https://vpn.example.com\"\r\n" ++
+        "ATRUST_USERNAME='alice'\n" ++
+        "ATRUST_PASSWORD=\n" ++
+        "ATRUST_EMPTY=from_dotenv\n";
+
+    var lookup = try EnvLookup.initFromSlice(alloc, &penv, content);
+    defer lookup.deinit(alloc);
+
+    try std.testing.expectEqualStrings("atrust", lookup.get("ATRUST_BACKEND").?);
+    try std.testing.expectEqualStrings("https://vpn.example.com", lookup.get("ATRUST_SERVER").?);
+    try std.testing.expectEqualStrings("alice", lookup.get("ATRUST_USERNAME").?);
+    try std.testing.expectEqualStrings("", lookup.get("ATRUST_PASSWORD").?);
+    try std.testing.expectEqualStrings("from_dotenv", lookup.get("ATRUST_EMPTY").?);
+    try std.testing.expect(envOrNull(&lookup, "ATRUST_PASSWORD") == null);
+    try std.testing.expect(lookup.get("MISSING_KEY") == null);
 }
 
 test {

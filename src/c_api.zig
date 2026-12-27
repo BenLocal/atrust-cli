@@ -1,10 +1,18 @@
 const std = @import("std");
+const builtin = @import("builtin");
 pub const c = std.c;
 
 const SigHandler = ?*align(1) const fn (c_int) callconv(.c) void;
 extern "c" fn time(tloc: ?*i64) i64;
 extern "c" fn signal(signum: c_int, handler: SigHandler) SigHandler;
-extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
+extern "c" fn ferror(stream: *c.FILE) c_int;
+const has_darwin_arc4random = builtin.os.tag.isDarwin();
+const getrandom = if (has_darwin_arc4random) void else struct {
+    extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
+}.getrandom;
+const arc4random_buf = if (has_darwin_arc4random) struct {
+    extern "c" fn arc4random_buf(buf: [*]u8, nbytes: usize) void;
+}.arc4random_buf else void;
 
 pub const RTLD_NOW_GLOBAL: c.RTLD = .{ .NOW = true, .GLOBAL = true };
 
@@ -328,13 +336,18 @@ pub fn fillRandomNonZero(buf: []u8) error{RandomFailed}!void {
     var i: usize = 0;
     while (i < buf.len) {
         const want = @min(tmp.len, buf.len - i);
-        const rc = getrandom(&tmp, want, 0);
-        if (rc < 0) {
-            if (errnoVal() == @backingInt(c.E.INTR)) continue;
-            return error.RandomFailed;
-        }
-        if (rc == 0) return error.RandomFailed;
-        const n: usize = @intCast(rc);
+        const n: usize = if (comptime has_darwin_arc4random) blk: {
+            arc4random_buf(&tmp, want);
+            break :blk want;
+        } else blk: {
+            const rc = getrandom(&tmp, want, 0);
+            if (rc < 0) {
+                if (errnoVal() == @backingInt(c.E.INTR)) continue;
+                return error.RandomFailed;
+            }
+            if (rc == 0) return error.RandomFailed;
+            break :blk @intCast(rc);
+        };
         for (tmp[0..n]) |b| {
             if (b != 0) {
                 buf[i] = b;
@@ -343,4 +356,29 @@ pub fn fillRandomNonZero(buf: []u8) error{RandomFailed}!void {
             }
         }
     }
+}
+
+pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+
+    const fp = c.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
+    defer _ = c.fclose(fp);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = c.fread(&buf, 1, buf.len, fp);
+        if (n > 0) {
+            if (out.items.len + n > max_bytes) return error.FileTooBig;
+            try out.appendSlice(allocator, buf[0..n]);
+        }
+        if (n < buf.len) {
+            if (ferror(fp) != 0) return error.ReadFailed;
+            break;
+        }
+    }
+    return try out.toOwnedSlice(allocator);
 }

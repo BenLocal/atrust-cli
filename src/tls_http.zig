@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c_api = @import("c_api.zig");
 const c = c_api.c;
 
@@ -42,11 +43,24 @@ pub const TlsLib = struct {
     }
 
     pub fn open() !TlsLib {
-        const candidates = [_][*:0]const u8{
+        const darwin_candidates = [_][*:0]const u8{
+            "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+            "/opt/homebrew/lib/libssl.3.dylib",
+            "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+            "/usr/local/lib/libssl.3.dylib",
+            "libssl.3.dylib",
+            "libssl.1.1.dylib",
+            "libssl.dylib",
+        };
+        const linux_candidates = [_][*:0]const u8{
             "libssl.so.3",
             "libssl.so.1.1",
             "libssl.so",
         };
+        const candidates: []const [*:0]const u8 = if (builtin.os.tag.isDarwin())
+            &darwin_candidates
+        else
+            &linux_candidates;
 
         var handle: ?*anyopaque = null;
         for (candidates) |lib_name| {
