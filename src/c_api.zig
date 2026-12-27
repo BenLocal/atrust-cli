@@ -1,7 +1,7 @@
 const std = @import("std");
 pub const c = std.c;
 
-const SigHandler = ?*const fn (c_int) callconv(.c) void;
+const SigHandler = ?*align(1) const fn (c_int) callconv(.c) void;
 extern "c" fn time(tloc: ?*i64) i64;
 extern "c" fn signal(signum: c_int, handler: SigHandler) SigHandler;
 extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
