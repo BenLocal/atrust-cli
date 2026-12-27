@@ -1,93 +1,9 @@
 const std = @import("std");
-const c_api = @import("c_api.zig");
-const atrust_portal = @import("atrust_portal.zig");
+const c_api = @import("../common/c_api.zig");
+const types = @import("../common/types.zig");
+const atrust_portal = @import("portal.zig");
 
 pub const DEFAULT_CORE_PORT: u16 = atrust_portal.DEFAULT_CORE_PORT;
-
-pub const AuthType = enum(i32) {
-    ok = 0,
-    password = 1,
-    sms = 2,
-    common = 3,
-    radius = 4,
-    totp = 5,
-    captcha = 100,
-    unsupported = 0xff,
-
-    pub fn fromRaw(raw: i32) AuthType {
-        return switch (raw) {
-            0 => .ok,
-            1 => .password,
-            2 => .sms,
-            3 => .common,
-            4 => .radius,
-            5 => .totp,
-            100 => .captcha,
-            else => .unsupported,
-        };
-    }
-
-    pub fn name(self: AuthType) []const u8 {
-        return switch (self) {
-            .ok => "ok",
-            .password => "password",
-            .sms => "sms",
-            .common => "common",
-            .radius => "radius",
-            .totp => "totp",
-            .captcha => "captcha",
-            .unsupported => "unsupported",
-        };
-    }
-};
-
-pub const StatusSnapshot = struct {
-    sdk_code: i32 = 0,
-    user_status: i32 = 0,
-    tunnel_status: i32 = 0,
-    connected: bool = false,
-};
-
-pub const LoginResult = struct {
-    rc: i32,
-    next_auth: AuthType,
-    error_message: ?[]u8 = null,
-    phone_hint: ?[]u8 = null,
-    ticket_or_data: ?[]u8 = null,
-
-    pub fn deinit(self: *LoginResult, allocator: std.mem.Allocator) void {
-        if (self.error_message) |s| allocator.free(s);
-        if (self.phone_hint) |s| allocator.free(s);
-        if (self.ticket_or_data) |s| allocator.free(s);
-    }
-};
-
-pub const SmsFetchResult = struct {
-    rc: i32,
-    countdown: i32 = 60,
-    phone_hint: ?[]u8 = null,
-    error_message: ?[]u8 = null,
-
-    pub fn deinit(self: *SmsFetchResult, allocator: std.mem.Allocator) void {
-        if (self.phone_hint) |s| allocator.free(s);
-        if (self.error_message) |s| allocator.free(s);
-    }
-};
-
-pub const CaptchaFetchResult = struct {
-    rc: i32,
-    mime: []u8,
-    image_data: []u8,
-    captcha_id: ?[]u8 = null,
-    error_message: ?[]u8 = null,
-
-    pub fn deinit(self: *CaptchaFetchResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.mime);
-        allocator.free(self.image_data);
-        if (self.captcha_id) |s| allocator.free(s);
-        if (self.error_message) |s| allocator.free(s);
-    }
-};
 
 const MockScenario = enum {
     direct,
@@ -175,7 +91,7 @@ pub const Sdk = union(enum) {
         }
     }
 
-    pub fn queryStatus(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) !StatusSnapshot {
+    pub fn queryStatus(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) !types.StatusSnapshot {
         switch (self.*) {
             .real => |*r| return try r.queryStatus(allocator, server),
             .mock => |*m| {
@@ -209,7 +125,7 @@ pub const Sdk = union(enum) {
         username: []const u8,
         password: []const u8,
         skip_secondary: bool,
-    ) !LoginResult {
+    ) !types.LoginResult {
         switch (self.*) {
             .real => |*r| {
                 const res = try r.loginByPwd(allocator, server, username, password, skip_secondary);
@@ -295,7 +211,7 @@ pub const Sdk = union(enum) {
         }
     }
 
-    pub fn fetchSms(self: *Sdk, allocator: std.mem.Allocator) !SmsFetchResult {
+    pub fn fetchSms(self: *Sdk, allocator: std.mem.Allocator) !types.SmsFetchResult {
         switch (self.*) {
             .real => |*r| return try r.portalFetchSms(allocator),
             .mock => |*m| {
@@ -318,7 +234,7 @@ pub const Sdk = union(enum) {
         self.waitForTunnelReady(allocator, srv);
     }
 
-    pub fn loginBySms(self: *Sdk, allocator: std.mem.Allocator, code: []const u8) !LoginResult {
+    pub fn loginBySms(self: *Sdk, allocator: std.mem.Allocator, code: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| {
                 const res = try r.portalLoginBySms(allocator, code);
@@ -346,7 +262,7 @@ pub const Sdk = union(enum) {
         }
     }
 
-    pub fn loginByTotp(self: *Sdk, allocator: std.mem.Allocator, token: []const u8) !LoginResult {
+    pub fn loginByTotp(self: *Sdk, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| {
                 const res = try r.portalLoginByTotp(allocator, token);
@@ -373,7 +289,7 @@ pub const Sdk = union(enum) {
         }
     }
 
-    pub fn loginByRadius(self: *Sdk, allocator: std.mem.Allocator, token: []const u8) !LoginResult {
+    pub fn loginByRadius(self: *Sdk, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| {
                 const res = try r.portalLoginByRadius(allocator, token);
@@ -400,7 +316,7 @@ pub const Sdk = union(enum) {
         }
     }
 
-    pub fn fetchCaptcha(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) !CaptchaFetchResult {
+    pub fn fetchCaptcha(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) !types.CaptchaFetchResult {
         switch (self.*) {
             .real => |*r| return try r.fetchCaptcha(allocator, server),
             .mock => |*m| {
@@ -431,7 +347,7 @@ pub const Sdk = union(enum) {
         }
     }
 
-    pub fn checkCaptcha(self: *Sdk, allocator: std.mem.Allocator, code: []const u8) !LoginResult {
+    pub fn checkCaptcha(self: *Sdk, allocator: std.mem.Allocator, code: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| return try r.queueCaptcha(allocator, code),
             .mock => |*m| {
@@ -466,7 +382,7 @@ pub const Sdk = union(enum) {
     }
 };
 
-pub fn sdkCheck(allocator: std.mem.Allocator, core_port: u16) ![]u8 {
+pub fn check(allocator: std.mem.Allocator, core_port: u16) ![]u8 {
     return try atrust_portal.check(allocator, core_port);
 }
 
@@ -478,7 +394,7 @@ test "mock sdk login flows" {
     var r1 = try sdk.loginByPwd(alloc, "https://vpn.example.com", "alice-sms", "secret", false);
     defer r1.deinit(alloc);
     try std.testing.expectEqual(@as(i32, 0), r1.rc);
-    try std.testing.expectEqual(AuthType.sms, r1.next_auth);
+    try std.testing.expectEqual(types.AuthType.sms, r1.next_auth);
 
     var sms_bad = try sdk.loginBySms(alloc, "000000");
     defer sms_bad.deinit(alloc);
@@ -487,7 +403,7 @@ test "mock sdk login flows" {
     var sms_ok = try sdk.loginBySms(alloc, "123456");
     defer sms_ok.deinit(alloc);
     try std.testing.expectEqual(@as(i32, 0), sms_ok.rc);
-    try std.testing.expectEqual(AuthType.ok, sms_ok.next_auth);
+    try std.testing.expectEqual(types.AuthType.ok, sms_ok.next_auth);
 
     const st = try sdk.queryStatus(alloc, "https://vpn.example.com");
     try std.testing.expect(st.connected);

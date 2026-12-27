@@ -1,8 +1,8 @@
 const std = @import("std");
-const c_api = @import("c_api.zig");
-const tls_http = @import("tls_http.zig");
-const rsa = @import("rsa.zig");
-const sdk_mod = @import("sdk.zig");
+const c_api = @import("../common/c_api.zig");
+const tls_http = @import("../common/tls_http.zig");
+const rsa = @import("../common/rsa.zig");
+const types = @import("../common/types.zig");
 
 pub const DEFAULT_CORE_PORT: u16 = 54630;
 const CORE_PORTS = [_]u16{ 54630, 54641, 54652 };
@@ -533,7 +533,7 @@ pub const AtrustPortal = struct {
         return resp;
     }
 
-    pub fn fetchCaptcha(self: *AtrustPortal, allocator: std.mem.Allocator, server: []const u8) !sdk_mod.CaptchaFetchResult {
+    pub fn fetchCaptcha(self: *AtrustPortal, allocator: std.mem.Allocator, server: []const u8) !types.CaptchaFetchResult {
         if (server.len == 0) {
             return .{
                 .rc = -2,
@@ -614,7 +614,7 @@ pub const AtrustPortal = struct {
         };
     }
 
-    pub fn queueCaptcha(self: *AtrustPortal, allocator: std.mem.Allocator, code: []const u8) !sdk_mod.LoginResult {
+    pub fn queueCaptcha(self: *AtrustPortal, allocator: std.mem.Allocator, code: []const u8) !types.LoginResult {
         const trimmed = std.mem.trim(u8, code, " \t\r\n");
         if (trimmed.len == 0) {
             return .{
@@ -701,7 +701,7 @@ pub const AtrustPortal = struct {
         return error.CoreAgentNotReachable;
     }
 
-    pub fn queryStatus(self: *AtrustPortal, allocator: std.mem.Allocator, server: []const u8) !sdk_mod.StatusSnapshot {
+    pub fn queryStatus(self: *AtrustPortal, allocator: std.mem.Allocator, server: []const u8) !types.StatusSnapshot {
         if (server.len > 0 and self.server_url == null) {
             if (normalizeServerUrl(allocator, server)) |norm| {
                 self.server_url = norm;
@@ -822,7 +822,7 @@ pub const AtrustPortal = struct {
         username: []const u8,
         password: []const u8,
         skip_secondary: bool,
-    ) !sdk_mod.LoginResult {
+    ) !types.LoginResult {
         _ = skip_secondary;
         if (server.len == 0) {
             return .{
@@ -918,7 +918,7 @@ pub const AtrustPortal = struct {
         core_port_opt: ?u16,
         http_status: u16,
         resp_body: []const u8,
-    ) !sdk_mod.LoginResult {
+    ) !types.LoginResult {
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_body, .{}) catch {
             return .{
                 .rc = if (http_status >= 400) @intCast(http_status) else -1,
@@ -988,7 +988,7 @@ pub const AtrustPortal = struct {
         allocator: std.mem.Allocator,
         core_port_in: ?u16,
         initial_data: std.json.Value,
-    ) !sdk_mod.LoginResult {
+    ) !types.LoginResult {
         const core_port_opt = core_port_in orelse (self.detectCorePort(allocator) catch null);
 
         var cur_sid_ticket: ?[]u8 = null;
@@ -1202,7 +1202,7 @@ pub const AtrustPortal = struct {
         };
     }
 
-    pub fn portalFetchSms(self: *AtrustPortal, allocator: std.mem.Allocator) !sdk_mod.SmsFetchResult {
+    pub fn portalFetchSms(self: *AtrustPortal, allocator: std.mem.Allocator) !types.SmsFetchResult {
         var resp = try self.portalRequest(allocator, "POST", "/passport/v1/public/sendSms", "{}");
         if (resp.status == 404) {
             resp.deinit(allocator);
@@ -1234,7 +1234,7 @@ pub const AtrustPortal = struct {
         };
     }
 
-    pub fn portalLoginBySms(self: *AtrustPortal, allocator: std.mem.Allocator, code_str: []const u8) !sdk_mod.LoginResult {
+    pub fn portalLoginBySms(self: *AtrustPortal, allocator: std.mem.Allocator, code_str: []const u8) !types.LoginResult {
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(allocator);
         try payload.appendSlice(allocator, "{\"code\":");
@@ -1250,7 +1250,7 @@ pub const AtrustPortal = struct {
         return try self.handlePortalAuthResponse(allocator, self.detected_core_port, resp.status, resp.body);
     }
 
-    pub fn portalLoginByTotp(self: *AtrustPortal, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+    pub fn portalLoginByTotp(self: *AtrustPortal, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(allocator);
         try payload.appendSlice(allocator, "{\"code\":");
@@ -1262,7 +1262,7 @@ pub const AtrustPortal = struct {
         return try self.handlePortalAuthResponse(allocator, self.detected_core_port, resp.status, resp.body);
     }
 
-    pub fn portalLoginByRadius(self: *AtrustPortal, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+    pub fn portalLoginByRadius(self: *AtrustPortal, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         const enc = if (self.pub_key != null and self.anti_replay_rand != null) blk: {
             const plain = try std.fmt.allocPrint(allocator, "{s}_{s}", .{ token, self.anti_replay_rand.? });
             defer {

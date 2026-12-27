@@ -1,7 +1,8 @@
 const std = @import("std");
 const c_api = @import("c_api.zig");
-const sdk_mod = @import("sdk.zig");
-const backend_mod = @import("backend.zig");
+const types = @import("types.zig");
+const atrust_mod = @import("../atrust/client.zig");
+const backend_mod = @import("../backend.zig");
 const proxy_mod = @import("proxy.zig");
 const tls_http = @import("tls_http.zig");
 
@@ -47,7 +48,7 @@ pub const Config = struct {
     socks_port: u16 = 1080,
     http_proxy_listen: []const u8 = "127.0.0.1",
     http_proxy_port: u16 = 8118,
-    core_port: u16 = sdk_mod.DEFAULT_CORE_PORT,
+    core_port: u16 = atrust_mod.DEFAULT_CORE_PORT,
     ecagent_port: u16 = 54530,
     mock_sdk: bool = false,
     allow_proxy_without_vpn: bool = false,
@@ -578,7 +579,7 @@ pub const AppState = struct {
         self.appendLogLocked("logged out");
     }
 
-    fn applyLoginResultLocked(self: *AppState, res: *const sdk_mod.LoginResult, from_pwd: bool) void {
+    fn applyLoginResultLocked(self: *AppState, res: *const types.LoginResult, from_pwd: bool) void {
         self.last_rc = res.rc;
         if (res.phone_hint) |p| self.setSlice(&self.phone_hint, p);
 

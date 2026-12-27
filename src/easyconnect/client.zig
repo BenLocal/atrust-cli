@@ -1,8 +1,8 @@
 const std = @import("std");
-const c_api = @import("c_api.zig");
-const sdk_mod = @import("sdk.zig");
-const tls_http = @import("tls_http.zig");
-const rsa = @import("rsa.zig");
+const c_api = @import("../common/c_api.zig");
+const types = @import("../common/types.zig");
+const tls_http = @import("../common/tls_http.zig");
+const rsa = @import("../common/rsa.zig");
 
 pub const rsaEncryptHex = rsa.rsaEncryptHex;
 
@@ -494,7 +494,7 @@ const EasyConnectReal = struct {
         server: []const u8,
         username: []const u8,
         password: []const u8,
-    ) !sdk_mod.LoginResult {
+    ) !types.LoginResult {
         if (username.len == 0 or password.len == 0) {
             return .{
                 .rc = 20004,
@@ -566,7 +566,7 @@ const EasyConnectReal = struct {
         return try self.handleAuthXml(allocator, resp.body);
     }
 
-    fn fetchCaptcha(self: *EasyConnectReal, allocator: std.mem.Allocator, server: []const u8) !sdk_mod.CaptchaFetchResult {
+    fn fetchCaptcha(self: *EasyConnectReal, allocator: std.mem.Allocator, server: []const u8) !types.CaptchaFetchResult {
         if (self.twf_id == null and server.len > 0) {
             self.portalInit(allocator, server) catch {};
         }
@@ -605,7 +605,7 @@ const EasyConnectReal = struct {
         };
     }
 
-    fn checkCaptcha(self: *EasyConnectReal, allocator: std.mem.Allocator, code: []const u8) !sdk_mod.LoginResult {
+    fn checkCaptcha(self: *EasyConnectReal, allocator: std.mem.Allocator, code: []const u8) !types.LoginResult {
         if (code.len == 0) {
             return .{
                 .rc = 20023,
@@ -621,7 +621,7 @@ const EasyConnectReal = struct {
         };
     }
 
-    fn fetchSms(self: *EasyConnectReal, allocator: std.mem.Allocator) !sdk_mod.SmsFetchResult {
+    fn fetchSms(self: *EasyConnectReal, allocator: std.mem.Allocator) !types.SmsFetchResult {
         var phone_hint: ?[]u8 = null;
         errdefer if (phone_hint) |p| allocator.free(p);
 
@@ -670,7 +670,7 @@ const EasyConnectReal = struct {
         };
     }
 
-    fn loginBySms(self: *EasyConnectReal, allocator: std.mem.Allocator, code: []const u8) !sdk_mod.LoginResult {
+    fn loginBySms(self: *EasyConnectReal, allocator: std.mem.Allocator, code: []const u8) !types.LoginResult {
         const enc = try tls_http.urlEncode(allocator, code);
         defer allocator.free(enc);
         const body = try std.fmt.allocPrint(allocator, "svpn_inputsms={s}", .{enc});
@@ -681,7 +681,7 @@ const EasyConnectReal = struct {
         return try self.handleAuthXml(allocator, resp.body);
     }
 
-    fn loginByTotp(self: *EasyConnectReal, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+    fn loginByTotp(self: *EasyConnectReal, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         const tok_enc = try tls_http.urlEncode(allocator, token);
         defer allocator.free(tok_enc);
 
@@ -702,7 +702,7 @@ const EasyConnectReal = struct {
         return try self.handleAuthXml(allocator, resp.body);
     }
 
-    fn loginByRadius(self: *EasyConnectReal, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+    fn loginByRadius(self: *EasyConnectReal, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         const tok_enc = try tls_http.urlEncode(allocator, token);
         defer allocator.free(tok_enc);
         const body = try std.fmt.allocPrint(allocator, "svpn_inputradius={s}", .{tok_enc});
@@ -713,7 +713,7 @@ const EasyConnectReal = struct {
         return try self.handleAuthXml(allocator, resp.body);
     }
 
-    fn completeHidAuth(self: *EasyConnectReal, allocator: std.mem.Allocator, depth: u8) anyerror!sdk_mod.LoginResult {
+    fn completeHidAuth(self: *EasyConnectReal, allocator: std.mem.Allocator, depth: u8) anyerror!types.LoginResult {
         const host = self.server_host orelse return error.MissingServerUrl;
         const port = self.detectEcAgent(allocator) catch |err| {
             return .{
@@ -839,11 +839,11 @@ const EasyConnectReal = struct {
         return try self.handleAuthXmlInner(allocator, resp.body, depth + 1);
     }
 
-    fn handleAuthXml(self: *EasyConnectReal, allocator: std.mem.Allocator, xml: []const u8) !sdk_mod.LoginResult {
+    fn handleAuthXml(self: *EasyConnectReal, allocator: std.mem.Allocator, xml: []const u8) !types.LoginResult {
         return try self.handleAuthXmlInner(allocator, xml, 0);
     }
 
-    fn handleAuthXmlInner(self: *EasyConnectReal, allocator: std.mem.Allocator, xml: []const u8, depth: u8) anyerror!sdk_mod.LoginResult {
+    fn handleAuthXmlInner(self: *EasyConnectReal, allocator: std.mem.Allocator, xml: []const u8, depth: u8) anyerror!types.LoginResult {
         if (try extractXmlTag(allocator, xml, "TwfID")) |twf| {
             defer allocator.free(twf);
             if (twf.len > 0) try self.setTwfId(allocator, twf);
@@ -949,7 +949,7 @@ const EasyConnectReal = struct {
         };
     }
 
-    fn queryStatus(self: *EasyConnectReal, allocator: std.mem.Allocator) !sdk_mod.StatusSnapshot {
+    fn queryStatus(self: *EasyConnectReal, allocator: std.mem.Allocator) !types.StatusSnapshot {
         if (!self.tunnel_started) {
             return .{
                 .sdk_code = 0,
@@ -1249,7 +1249,7 @@ pub const EasyConnect = union(enum) {
         };
     }
 
-    pub fn queryStatus(self: *EasyConnect, allocator: std.mem.Allocator, server: []const u8) !sdk_mod.StatusSnapshot {
+    pub fn queryStatus(self: *EasyConnect, allocator: std.mem.Allocator, server: []const u8) !types.StatusSnapshot {
         switch (self.*) {
             .real => |*r| return try r.queryStatus(allocator),
             .mock => |*m| {
@@ -1273,7 +1273,7 @@ pub const EasyConnect = union(enum) {
         username: []const u8,
         password: []const u8,
         skip_secondary: bool,
-    ) !sdk_mod.LoginResult {
+    ) !types.LoginResult {
         _ = skip_secondary;
         switch (self.*) {
             .real => |*r| return try r.loginByPwd(allocator, server, username, password),
@@ -1337,7 +1337,7 @@ pub const EasyConnect = union(enum) {
         }
     }
 
-    pub fn fetchSms(self: *EasyConnect, allocator: std.mem.Allocator) !sdk_mod.SmsFetchResult {
+    pub fn fetchSms(self: *EasyConnect, allocator: std.mem.Allocator) !types.SmsFetchResult {
         switch (self.*) {
             .real => |*r| return try r.fetchSms(allocator),
             .mock => |*m| {
@@ -1351,7 +1351,7 @@ pub const EasyConnect = union(enum) {
         }
     }
 
-    pub fn loginBySms(self: *EasyConnect, allocator: std.mem.Allocator, code: []const u8) !sdk_mod.LoginResult {
+    pub fn loginBySms(self: *EasyConnect, allocator: std.mem.Allocator, code: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| return try r.loginBySms(allocator, code),
             .mock => |*m| {
@@ -1375,7 +1375,7 @@ pub const EasyConnect = union(enum) {
         }
     }
 
-    pub fn loginByTotp(self: *EasyConnect, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+    pub fn loginByTotp(self: *EasyConnect, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| return try r.loginByTotp(allocator, token),
             .mock => |*m| {
@@ -1398,7 +1398,7 @@ pub const EasyConnect = union(enum) {
         }
     }
 
-    pub fn loginByRadius(self: *EasyConnect, allocator: std.mem.Allocator, token: []const u8) !sdk_mod.LoginResult {
+    pub fn loginByRadius(self: *EasyConnect, allocator: std.mem.Allocator, token: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| return try r.loginByRadius(allocator, token),
             .mock => |*m| {
@@ -1421,7 +1421,7 @@ pub const EasyConnect = union(enum) {
         }
     }
 
-    pub fn fetchCaptcha(self: *EasyConnect, allocator: std.mem.Allocator, server: []const u8) !sdk_mod.CaptchaFetchResult {
+    pub fn fetchCaptcha(self: *EasyConnect, allocator: std.mem.Allocator, server: []const u8) !types.CaptchaFetchResult {
         switch (self.*) {
             .real => |*r| return try r.fetchCaptcha(allocator, server),
             .mock => |*m| {
@@ -1450,7 +1450,7 @@ pub const EasyConnect = union(enum) {
         }
     }
 
-    pub fn checkCaptcha(self: *EasyConnect, allocator: std.mem.Allocator, code: []const u8) !sdk_mod.LoginResult {
+    pub fn checkCaptcha(self: *EasyConnect, allocator: std.mem.Allocator, code: []const u8) !types.LoginResult {
         switch (self.*) {
             .real => |*r| return try r.checkCaptcha(allocator, code),
             .mock => |*m| {

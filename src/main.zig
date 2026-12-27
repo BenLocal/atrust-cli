@@ -1,12 +1,12 @@
 const std = @import("std");
-const c_api = @import("c_api.zig");
-const sdk_mod = @import("sdk.zig");
-const ec_mod = @import("easyconnect.zig");
+const c_api = @import("common/c_api.zig");
+const atrust_mod = @import("atrust/client.zig");
+const ec_mod = @import("easyconnect/client.zig");
 const backend_mod = @import("backend.zig");
-const state_mod = @import("state.zig");
-const proxy_mod = @import("proxy.zig");
-const web_mod = @import("web.zig");
-const cli_client = @import("cli_client.zig");
+const state_mod = @import("common/state.zig");
+const proxy_mod = @import("common/proxy.zig");
+const web_mod = @import("common/web.zig");
+const cli_client = @import("common/cli_client.zig");
 
 var stop_requested = std.atomic.Value(bool).init(false);
 
@@ -160,7 +160,7 @@ fn parseBackendKindEnv(env: *const EnvLookup) backend_mod.BackendKind {
 
 fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var backend_kind = parseBackendKindEnv(env);
-    var core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch sdk_mod.DEFAULT_CORE_PORT;
+    var core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch atrust_mod.DEFAULT_CORE_PORT;
     var ecagent_port = std.fmt.parseInt(u16, envOr(env, "ECAGENT_PORT", "54530"), 10) catch ec_mod.DEFAULT_ECAGENT_PORT;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -185,7 +185,7 @@ fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []
     }
 
     const msg = switch (backend_kind) {
-        .atrust => sdk_mod.sdkCheck(alloc, core_port) catch |err| {
+        .atrust => atrust_mod.check(alloc, core_port) catch |err| {
             c_api.printErr(alloc, "sdk-check failed for atrust (port {d}): {s}\n", .{ core_port, @errorName(err) });
             std.process.exit(1);
         },
@@ -208,7 +208,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         .socks_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_SOCKS_PORT", "1080"), 10) catch 1080,
         .http_proxy_listen = envOr(env, "ATRUST_HTTP_PROXY_LISTEN", "127.0.0.1"),
         .http_proxy_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_HTTP_PROXY_PORT", "8118"), 10) catch 8118,
-        .core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch sdk_mod.DEFAULT_CORE_PORT,
+        .core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch atrust_mod.DEFAULT_CORE_PORT,
         .ecagent_port = std.fmt.parseInt(u16, envOr(env, "ECAGENT_PORT", "54530"), 10) catch ec_mod.DEFAULT_ECAGENT_PORT,
         .mock_sdk = std.mem.eql(u8, envOr(env, "ATRUST_MOCK_SDK", "0"), "1"),
         .allow_proxy_without_vpn = std.mem.eql(u8, envOr(env, "ATRUST_ALLOW_PROXY_WITHOUT_VPN", "0"), "1"),
@@ -845,13 +845,14 @@ test "EnvLookup parses .env lines and preserves process env precedence" {
 }
 
 test {
-    _ = @import("rsa.zig");
-    _ = @import("atrust_portal.zig");
-    _ = @import("sdk.zig");
-    _ = @import("tls_http.zig");
-    _ = @import("easyconnect.zig");
+    _ = @import("common/types.zig");
+    _ = @import("common/rsa.zig");
+    _ = @import("common/tls_http.zig");
+    _ = @import("common/state.zig");
+    _ = @import("common/proxy.zig");
+    _ = @import("common/cli_client.zig");
+    _ = @import("atrust/portal.zig");
+    _ = @import("atrust/client.zig");
+    _ = @import("easyconnect/client.zig");
     _ = @import("backend.zig");
-    _ = @import("state.zig");
-    _ = @import("proxy.zig");
-    _ = @import("cli_client.zig");
 }
