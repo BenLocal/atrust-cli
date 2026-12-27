@@ -237,6 +237,7 @@ const EasyConnectReal = struct {
     pending_rand_code: ?[]u8 = null,
     totp_v2: bool = false,
     sms_phone_hint: ?[]u8 = null,
+    tunnel_started: bool = false,
     connected: bool = false,
     user_status: i32 = 0,
     tunnel_status: i32 = 0,
@@ -314,6 +315,7 @@ const EasyConnectReal = struct {
             clearStr(allocator, &self.pending_rand_code);
             self.rnd_img_required = false;
             self.totp_v2 = false;
+            self.tunnel_started = false;
         }
     }
 
@@ -537,6 +539,7 @@ const EasyConnectReal = struct {
         try self.ecAgentExpectOk(allocator, port, "DoXmlConfigure", &.{"1"});
         try self.ecAgentExpectOk(allocator, port, "DoXmlConfigure", &.{"2"});
         try self.ecAgentExpectOk(allocator, port, "StartService", &.{});
+        self.tunnel_started = true;
 
         // Poll service state until tunnel/TCP services leave starting state (17/25).
         var attempt: usize = 0;
@@ -808,7 +811,137 @@ const EasyConnectReal = struct {
         return try self.handleAuthXml(allocator, resp.body);
     }
 
+    fn completeHidAuth(self: *EasyConnectReal, allocator: std.mem.Allocator, depth: u8) anyerror!sdk_mod.LoginResult {
+        const host = self.server_host orelse return error.MissingServerUrl;
+        const port = self.detectEcAgent(allocator) catch |err| {
+            return .{
+                .rc = 20013,
+                .next_auth = .password,
+                .error_message = try std.fmt.allocPrint(
+                    allocator,
+                    "auth/hid requires local EasyConnect ECAgent ({s})",
+                    .{@errorName(err)},
+                ),
+            };
+        };
+
+        const host_port = try std.fmt.allocPrint(allocator, "{s} {d}", .{ host, self.server_port });
+        defer allocator.free(host_port);
+
+        {
+            var init_res = try self.ecAgentParseResult(allocator, port, "InitEcAgent", &.{host_port}, 10_000);
+            defer init_res.deinit();
+            const rc = jsonValueAsInt(init_res.value.result) orelse 0;
+            if (rc != 1) {
+                const msg = init_res.value.debug orelse init_res.value.message orelse "unknown";
+                return .{
+                    .rc = 20013,
+                    .next_auth = .password,
+                    .error_message = try std.fmt.allocPrint(
+                        allocator,
+                        "auth/hid InitEcAgent failed (result={d}, {s})",
+                        .{ rc, msg },
+                    ),
+                };
+            }
+        }
+
+        var hid_info: ?HardIdInfo = null;
+        defer if (hid_info) |*hi| hi.deinit(allocator);
+
+        var last_hid_rc: i64 = 0;
+        var attempt: usize = 0;
+        while (attempt < 3) : (attempt += 1) {
+            var q_res = self.ecAgentParseResult(allocator, port, "DoQueryService", &.{"QUERY GETHARDID"}, 15_000) catch {
+                c_api.sleepMs(500);
+                continue;
+            };
+            defer q_res.deinit();
+            last_hid_rc = jsonValueAsInt(q_res.value.result) orelse 0;
+            if (last_hid_rc == 1) {
+                var parsed_hid = try parseHardIdData(allocator, q_res.value.data);
+                if (parsed_hid.hid.len > 0) {
+                    hid_info = parsed_hid;
+                    break;
+                }
+                parsed_hid.deinit(allocator);
+            }
+            c_api.sleepMs(500);
+        }
+
+        if (hid_info == null) {
+            return .{
+                .rc = 20013,
+                .next_auth = .password,
+                .error_message = try std.fmt.allocPrint(
+                    allocator,
+                    "auth/hid QUERY GETHARDID failed (result={d})",
+                    .{last_hid_rc},
+                ),
+            };
+        }
+
+        var all_hid: ?[]u8 = null;
+        defer if (all_hid) |a| allocator.free(a);
+        if (self.ecAgentParseResult(allocator, port, "DoQueryService", &.{"QUERY GETALLHARDID"}, 10_000)) |raw_all| {
+            var all_res = raw_all;
+            defer all_res.deinit();
+            if ((jsonValueAsInt(all_res.value.result) orelse 0) == 1) {
+                const id_val = jsonValueAsString(all_res.value.data) orelse
+                    jsonValueAsString(jsonObjectField(all_res.value.data, "id"));
+                if (id_val) |s| {
+                    if (s.len > 0) all_hid = try allocator.dupe(u8, s);
+                }
+            }
+        } else |_| {}
+
+        var hid_type: i32 = 2;
+        if (self.portalRequest(allocator, "GET", "/por/hardid.csp?manual_submit=1&apiversion=1", null)) |raw_cfg| {
+            var cfg_resp = raw_cfg;
+            defer cfg_resp.deinit(allocator);
+            if (try extractXmlTag(allocator, cfg_resp.body, "Result")) |r_str| {
+                defer allocator.free(r_str);
+                hid_type = std.fmt.parseInt(i32, r_str, 10) catch 2;
+            }
+        } else |_| {}
+
+        const hi = &hid_info.?;
+        const hid_payload = all_hid orelse hi.hid;
+        const hid_enc = try tls_http.urlEncode(allocator, hid_payload);
+        defer allocator.free(hid_enc);
+        const host_enc = try tls_http.urlEncode(allocator, hi.host_name);
+        defer allocator.free(host_enc);
+        const mac_enc = try tls_http.urlEncode(allocator, hi.mac_address);
+        defer allocator.free(mac_enc);
+
+        if (hid_type == 1) {
+            const body = try std.fmt.allocPrint(
+                allocator,
+                "hid={s}&hostname={s}&macaddress={s}",
+                .{ hid_enc, host_enc, mac_enc },
+            );
+            defer allocator.free(body);
+            var resp = try self.portalRequest(allocator, "POST", "/por/submithid.csp?apiversion=1", body);
+            defer resp.deinit(allocator);
+            return try self.handleAuthXmlInner(allocator, resp.body, depth + 1);
+        }
+
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "hid={s}&hostname={s}&macaddress={s}&ignore=0",
+            .{ hid_enc, host_enc, mac_enc },
+        );
+        defer allocator.free(body);
+        var resp = try self.portalRequest(allocator, "POST", "/por/login_hid.csp?manual_submit=1&apiversion=1", body);
+        defer resp.deinit(allocator);
+        return try self.handleAuthXmlInner(allocator, resp.body, depth + 1);
+    }
+
     fn handleAuthXml(self: *EasyConnectReal, allocator: std.mem.Allocator, xml: []const u8) !sdk_mod.LoginResult {
+        return try self.handleAuthXmlInner(allocator, xml, 0);
+    }
+
+    fn handleAuthXmlInner(self: *EasyConnectReal, allocator: std.mem.Allocator, xml: []const u8, depth: u8) anyerror!sdk_mod.LoginResult {
         if (try extractXmlTag(allocator, xml, "TwfID")) |twf| {
             defer allocator.free(twf);
             if (twf.len > 0) try self.setTwfId(allocator, twf);
@@ -839,6 +972,16 @@ const EasyConnectReal = struct {
 
             if (next_svc) |ns| {
                 if (ns.len > 0) {
+                    if (std.mem.indexOf(u8, ns, "hid") != null) {
+                        if (depth >= 2) {
+                            return .{
+                                .rc = 20013,
+                                .next_auth = .unsupported,
+                                .error_message = try allocator.dupe(u8, "EasyConnect auth/hid loop detected"),
+                            };
+                        }
+                        return try self.completeHidAuth(allocator, depth);
+                    }
                     if (std.mem.indexOf(u8, ns, "sms") != null) {
                         var phone = try extractXmlTag(allocator, xml, "Phone");
                         if (phone == null) phone = try extractXmlTag(allocator, xml, "CurPhone");
@@ -905,6 +1048,14 @@ const EasyConnectReal = struct {
     }
 
     fn queryStatus(self: *EasyConnectReal, allocator: std.mem.Allocator) !sdk_mod.StatusSnapshot {
+        if (!self.tunnel_started) {
+            return .{
+                .sdk_code = 0,
+                .user_status = self.user_status,
+                .tunnel_status = self.tunnel_status,
+                .connected = self.connected,
+            };
+        }
         const port = self.detected_ec_port orelse blk: {
             if (self.twf_id == null) {
                 return .{
@@ -989,6 +1140,7 @@ const EasyConnectReal = struct {
         self.tunnel_status = 0;
         self.rnd_img_required = false;
         self.totp_v2 = false;
+        self.tunnel_started = false;
         clearStr(allocator, &self.twf_id);
         clearStr(allocator, &self.ec_token);
         clearStr(allocator, &self.csrf_rand_code);
@@ -997,6 +1149,59 @@ const EasyConnectReal = struct {
         return 0;
     }
 };
+
+const HardIdInfo = struct {
+    hid: []u8,
+    mac_address: []u8,
+    host_name: []u8,
+
+    fn deinit(self: *HardIdInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.hid);
+        allocator.free(self.mac_address);
+        allocator.free(self.host_name);
+    }
+};
+
+fn parseHardIdData(allocator: std.mem.Allocator, data_val: ?std.json.Value) !HardIdInfo {
+    const empty = HardIdInfo{
+        .hid = try allocator.dupe(u8, ""),
+        .mac_address = try allocator.dupe(u8, ""),
+        .host_name = try allocator.dupe(u8, ""),
+    };
+    const v = data_val orelse return empty;
+    switch (v) {
+        .string => |s| {
+            allocator.free(empty.hid);
+            allocator.free(empty.mac_address);
+            allocator.free(empty.host_name);
+            var it = std.mem.splitScalar(u8, s, '|');
+            const hid = it.next() orelse "";
+            const mac = it.next() orelse "";
+            const host = it.next() orelse "";
+            return .{
+                .hid = try allocator.dupe(u8, hid),
+                .mac_address = try allocator.dupe(u8, mac),
+                .host_name = try allocator.dupe(u8, host),
+            };
+        },
+        .object => |obj| {
+            allocator.free(empty.hid);
+            allocator.free(empty.mac_address);
+            allocator.free(empty.host_name);
+            const hid = jsonValueAsString(obj.get("hid")) orelse "";
+            const mac = jsonValueAsString(obj.get("macAddress")) orelse
+                jsonValueAsString(obj.get("macaddress")) orelse "";
+            const host = jsonValueAsString(obj.get("hostName")) orelse
+                jsonValueAsString(obj.get("hostname")) orelse "";
+            return .{
+                .hid = try allocator.dupe(u8, hid),
+                .mac_address = try allocator.dupe(u8, mac),
+                .host_name = try allocator.dupe(u8, host),
+            };
+        },
+        else => return empty,
+    }
+}
 
 fn isServiceReady(code: i64) bool {
     return code == 18 or code == 20 or code == 42 or code == 43;
@@ -1016,9 +1221,11 @@ fn detectImageMime(content_type: ?[]const u8, body: []const u8) []const u8 {
 }
 
 fn mapEcErrorMessage(allocator: std.mem.Allocator, code: i32, xml: []const u8) ![]u8 {
-    if (try extractXmlTag(allocator, xml, "ErrorMsg")) |m| {
-        if (m.len > 0) return m;
-        allocator.free(m);
+    for ([_][]const u8{ "ErrorMsg", "Message", "Note" }) |tag| {
+        if (try extractXmlTag(allocator, xml, tag)) |m| {
+            if (m.len > 0) return m;
+            allocator.free(m);
+        }
     }
     const text: []const u8 = switch (code) {
         20004, 20009 => "invalid username or password",
@@ -1397,4 +1604,36 @@ test "extractXmlTag and unwrapJsonp" {
     const j = try unwrapJsonp(alloc, "cb1({\"type\":\"DetectECAgent\",\"result\":\"1\"});");
     defer alloc.free(j);
     try std.testing.expectEqualStrings("{\"type\":\"DetectECAgent\",\"result\":\"1\"}", j);
+}
+
+test "parseHardIdData handles pipe string and json object" {
+    const alloc = std.testing.allocator;
+
+    var p1 = try parseHardIdData(alloc, .{ .string = "HID123|00-11-22-33-44-55|myhost" });
+    defer p1.deinit(alloc);
+    try std.testing.expectEqualStrings("HID123", p1.hid);
+    try std.testing.expectEqualStrings("00-11-22-33-44-55", p1.mac_address);
+    try std.testing.expectEqualStrings("myhost", p1.host_name);
+
+    const json_str = "{\"data\":{\"hid\":\"H2\",\"macAddress\":\"aa-bb\",\"hostName\":\"mac\"}}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
+    defer parsed.deinit();
+    var p2 = try parseHardIdData(alloc, parsed.value.object.get("data"));
+    defer p2.deinit(alloc);
+    try std.testing.expectEqualStrings("H2", p2.hid);
+    try std.testing.expectEqualStrings("aa-bb", p2.mac_address);
+    try std.testing.expectEqualStrings("mac", p2.host_name);
+}
+
+test "mapEcErrorMessage falls back to Message and Note" {
+    const alloc = std.testing.allocator;
+    const xml = "<Auth><ErrorCode>20013</ErrorCode><Message><![CDATA[HID blocked]]></Message></Auth>";
+    const m = try mapEcErrorMessage(alloc, 20013, xml);
+    defer alloc.free(m);
+    try std.testing.expectEqualStrings("HID blocked", m);
+
+    const xml_note = "<Auth><ErrorCode>20099</ErrorCode><Note>Check device</Note></Auth>";
+    const m2 = try mapEcErrorMessage(alloc, 20099, xml_note);
+    defer alloc.free(m2);
+    try std.testing.expectEqualStrings("Check device", m2);
 }
