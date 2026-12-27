@@ -21,9 +21,9 @@ const FnSslWrite = *const fn (?*anyopaque, [*]const u8, c_int) callconv(.c) c_in
 const FnSslShutdown = *const fn (?*anyopaque) callconv(.c) c_int;
 const FnSslGetError = *const fn (?*const anyopaque, c_int) callconv(.c) c_int;
 
-/// Dynamically loaded OpenSSL client context used to speak TLSv1.2 (including static RSA ciphers)
-/// with Sangfor ECAgent (`127.0.0.1:54530`) and self-signed VPN portals.
-pub const TlsLib = struct {
+/// Lazy `dlopen("libssl")` fallback used ONLY when a legacy server (e.g. EasyConnect
+/// ECAgent on OpenSSL 1.0.2j with static RSA) fails pure-Zig `std.crypto.tls.Client`.
+const OpenSslFallback = struct {
     handle: *anyopaque,
     ctx: *anyopaque,
     ssl_ctx_free: FnSslCtxFree,
@@ -42,7 +42,7 @@ pub const TlsLib = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    pub fn open() !TlsLib {
+    fn open() !OpenSslFallback {
         const darwin_candidates = [_][*:0]const u8{
             "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
             "/opt/homebrew/lib/libssl.3.dylib",
@@ -89,9 +89,7 @@ pub const TlsLib = struct {
         const ctx = ssl_ctx_new(method) orelse return error.SslCtxInitFailed;
         errdefer ssl_ctx_free(ctx);
 
-        // Local ECAgent and many corporate VPN portals use self-signed certificates.
         ssl_ctx_set_verify(ctx, 0, null);
-        // Allow legacy/static RSA cipher suites (e.g. AES256-GCM-SHA384 on OpenSSL 1.0.2j ECAgent).
         if (ssl_ctx_set_cipher_list(ctx, "ALL:@SECLEVEL=0") != 1) {
             _ = ssl_ctx_set_cipher_list(ctx, "DEFAULT");
         }
@@ -112,12 +110,12 @@ pub const TlsLib = struct {
         };
     }
 
-    pub fn deinit(self: *TlsLib) void {
+    fn deinit(self: *OpenSslFallback) void {
         self.ssl_ctx_free(self.ctx);
         _ = c.dlclose(self.handle);
     }
 
-    fn writeAllSsl(self: *const TlsLib, ssl: *anyopaque, data: []const u8) !void {
+    fn writeAllSsl(self: *const OpenSslFallback, ssl: *anyopaque, data: []const u8) !void {
         var sent: usize = 0;
         while (sent < data.len) {
             const chunk_len: c_int = @intCast(@min(data.len - sent, 16384));
@@ -134,19 +132,118 @@ pub const TlsLib = struct {
         }
     }
 
-    fn readSomeSsl(self: *const TlsLib, ssl: *anyopaque, buf: []u8) !usize {
+    fn readSomeSsl(self: *const OpenSslFallback, ssl: *anyopaque, buf: []u8) !usize {
         while (true) {
             const n = self.ssl_read(ssl, buf.ptr, @intCast(buf.len));
             if (n > 0) return @intCast(n);
             if (n == 0) return 0;
             const err_code = self.ssl_get_error(ssl, n);
-            if (err_code == 6) return 0; // SSL_ERROR_ZERO_RETURN
+            if (err_code == 6) return 0;
             if (err_code == 5 and c_api.errnoVal() == @backingInt(c.E.INTR)) continue;
             if (err_code == 2 or err_code == 3 or c_api.errnoVal() == @backingInt(c.E.AGAIN)) {
                 return error.Timeout;
             }
             return error.TlsReadFailed;
         }
+    }
+};
+
+/// TLS transport context: uses Zig's built-in `std.crypto.tls.Client` by default
+/// (zero `.so` dependencies) and lazily loads `libssl` only if a legacy server requires it.
+pub const TlsLib = struct {
+    openssl: ?OpenSslFallback = null,
+    openssl_tried: bool = false,
+    used_openssl_fallback: bool = false,
+
+    pub fn open() !TlsLib {
+        return .{};
+    }
+
+    pub fn deinit(self: *TlsLib) void {
+        if (self.openssl) |*fb| {
+            fb.deinit();
+            self.openssl = null;
+        }
+    }
+
+    fn getOrOpenFallback(self: *TlsLib) ?*const OpenSslFallback {
+        if (self.openssl) |*fb| return fb;
+        if (!self.openssl_tried) {
+            self.openssl_tried = true;
+            self.openssl = OpenSslFallback.open() catch null;
+        }
+        return if (self.openssl) |*fb| fb else null;
+    }
+};
+
+const FdReader = struct {
+    fd: c_int,
+    interface: std.Io.Reader,
+
+    fn init(fd: c_int, buffer: []u8) FdReader {
+        return .{
+            .fd = fd,
+            .interface = .{
+                .vtable = &.{ .stream = stream },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *FdReader = @alignCast(@fieldParentPtr("interface", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        if (dest.len == 0) return 0;
+        const n = c_api.readSome(self.fd, dest) catch return error.ReadFailed;
+        if (n == 0) return error.EndOfStream;
+        w.advance(n);
+        return n;
+    }
+};
+
+const FdWriter = struct {
+    fd: c_int,
+    interface: std.Io.Writer,
+
+    fn init(fd: c_int, buffer: []u8) FdWriter {
+        return .{
+            .fd = fd,
+            .interface = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = buffer,
+                .end = 0,
+            },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *FdWriter = @alignCast(@fieldParentPtr("interface", w));
+        if (w.end > 0) {
+            c_api.writeAll(self.fd, w.buffer[0..w.end]) catch return error.WriteFailed;
+            w.end = 0;
+        }
+        var consumed: usize = 0;
+        if (data.len > 1) {
+            for (data[0 .. data.len - 1]) |slice| {
+                if (slice.len > 0) {
+                    c_api.writeAll(self.fd, slice) catch return error.WriteFailed;
+                    consumed += slice.len;
+                }
+            }
+        }
+        if (data.len > 0) {
+            const pattern = data[data.len - 1];
+            if (pattern.len > 0) {
+                var k: usize = 0;
+                while (k < splat) : (k += 1) {
+                    c_api.writeAll(self.fd, pattern) catch return error.WriteFailed;
+                    consumed += pattern.len;
+                }
+            }
+        }
+        return consumed;
     }
 };
 
@@ -223,12 +320,18 @@ pub fn urlEncode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+pub const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
 pub const RequestOptions = struct {
     method: []const u8 = "GET",
     url: []const u8,
     body: ?[]const u8 = null,
     content_type: []const u8 = "application/x-www-form-urlencoded",
     cookie: ?[]const u8 = null,
+    extra_headers: []const Header = &.{},
     timeout_ms: i32 = 15_000,
 };
 
@@ -236,11 +339,14 @@ pub const HttpResponse = struct {
     status: u16,
     content_type: ?[]u8 = null,
     set_cookie_twfid: ?[]u8 = null,
+    set_cookies: [][]u8 = &.{},
     body: []u8,
 
     pub fn deinit(self: *HttpResponse, allocator: std.mem.Allocator) void {
         if (self.content_type) |v| allocator.free(v);
         if (self.set_cookie_twfid) |v| allocator.free(v);
+        for (self.set_cookies) |c_str| allocator.free(c_str);
+        if (self.set_cookies.len > 0) allocator.free(self.set_cookies);
         allocator.free(self.body);
     }
 };
@@ -253,49 +359,50 @@ fn isIpLiteral(host: []const u8) bool {
     return host.len > 0;
 }
 
-pub fn request(
-    allocator: std.mem.Allocator,
-    tls_opt: ?*const TlsLib,
-    opts: RequestOptions,
-) !HttpResponse {
-    const parsed = try parseUrl(opts.url);
-    const fd = try c_api.connectTcp(parsed.host, parsed.port, opts.timeout_ms);
-    defer c_api.closeFd(fd);
-    c_api.setSocketTimeouts(fd, opts.timeout_ms);
+const ResponseProgress = struct {
+    hdr_end_opt: ?usize = null,
+    expected_cl: ?usize = null,
+    header_chunked: bool = false,
 
-    var ssl_handle: ?*anyopaque = null;
-    defer if (ssl_handle) |ssl| {
-        if (tls_opt) |t| {
-            _ = t.ssl_shutdown(ssl);
-            t.ssl_free(ssl);
+    fn inspect(self: *ResponseProgress, raw_items: []const u8) bool {
+        if (self.hdr_end_opt == null) {
+            if (std.mem.indexOf(u8, raw_items, "\r\n\r\n")) |idx| {
+                self.hdr_end_opt = idx + 4;
+                const hslice = raw_items[0..idx];
+                const fe = std.mem.indexOf(u8, hslice, "\r\n") orelse hslice.len;
+                if (fe + 2 <= hslice.len) {
+                    var hlines = std.mem.splitSequence(u8, hslice[fe + 2 ..], "\r\n");
+                    while (hlines.next()) |line| {
+                        if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                            const v = std.mem.trim(u8, line["content-length:".len..], " \t");
+                            self.expected_cl = std.fmt.parseInt(usize, v, 10) catch null;
+                        } else if (std.ascii.startsWithIgnoreCase(line, "transfer-encoding:")) {
+                            const v = std.mem.trim(u8, line["transfer-encoding:".len..], " \t");
+                            if (std.ascii.findIgnoreCase(v, "chunked") != null) {
+                                self.header_chunked = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
-    };
 
-    if (parsed.is_https) {
-        const tls = tls_opt orelse return error.TlsNotInitialized;
-        const ssl = tls.ssl_new(tls.ctx) orelse return error.SslInitFailed;
-        ssl_handle = ssl;
-
-        if (tls.ssl_set_fd(ssl, fd) != 1) return error.SslInitFailed;
-        if (!isIpLiteral(parsed.host)) {
-            const host_z = try allocator.dupeSentinel(u8, parsed.host, 0);
-            defer allocator.free(host_z);
-            _ = tls.ssl_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, @ptrCast(@constCast(host_z.ptr)));
+        if (self.hdr_end_opt) |he| {
+            if (self.expected_cl) |cl| {
+                if (raw_items.len >= he + cl) return true;
+            } else if (self.header_chunked) {
+                if (isChunkedComplete(raw_items[he..])) return true;
+            }
         }
-        if (tls.ssl_connect(ssl) != 1) return error.TlsHandshakeFailed;
+        return false;
     }
+};
 
+fn buildHttpRequest(allocator: std.mem.Allocator, parsed: ParsedUrl, opts: RequestOptions) ![]u8 {
     var req_buf: std.ArrayList(u8) = .empty;
-    defer req_buf.deinit(allocator);
+    errdefer req_buf.deinit(allocator);
 
-    const req_path = if (std.mem.startsWith(u8, parsed.path, "/"))
-        parsed.path
-    else blk: {
-        // Handle "?query" without leading "/"
-        break :blk parsed.path;
-    };
-    const path_prefix: []const u8 = if (std.mem.startsWith(u8, req_path, "/")) "" else "/";
-
+    const path_prefix: []const u8 = if (std.mem.startsWith(u8, parsed.path, "/")) "" else "/";
     const host_hdr = if ((parsed.is_https and parsed.port == 443) or (!parsed.is_https and parsed.port == 80))
         try allocator.dupe(u8, parsed.host)
     else if (std.mem.indexOfScalar(u8, parsed.host, ':') != null)
@@ -307,7 +414,7 @@ pub fn request(
     const first = try std.fmt.allocPrint(
         allocator,
         "{s} {s}{s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: atrust-cli/0.1\r\nAccept: */*\r\nConnection: close\r\n",
-        .{ opts.method, path_prefix, req_path, host_hdr },
+        .{ opts.method, path_prefix, parsed.path, host_hdr },
     );
     defer allocator.free(first);
     try req_buf.appendSlice(allocator, first);
@@ -317,6 +424,14 @@ pub fn request(
             const c_hdr = try std.fmt.allocPrint(allocator, "Cookie: {s}\r\n", .{cookie});
             defer allocator.free(c_hdr);
             try req_buf.appendSlice(allocator, c_hdr);
+        }
+    }
+
+    for (opts.extra_headers) |h| {
+        if (h.name.len > 0 and h.value.len > 0) {
+            const h_line = try std.fmt.allocPrint(allocator, "{s}: {s}\r\n", .{ h.name, h.value });
+            defer allocator.free(h_line);
+            try req_buf.appendSlice(allocator, h_line);
         }
     }
 
@@ -334,70 +449,198 @@ pub fn request(
     if (body_bytes.len > 0) {
         try req_buf.appendSlice(allocator, body_bytes);
     }
+    return try req_buf.toOwnedSlice(allocator);
+}
 
-    if (ssl_handle) |ssl| {
-        try tls_opt.?.writeAllSsl(ssl, req_buf.items);
-    } else {
-        try c_api.writeAll(fd, req_buf.items);
-    }
+fn executeZigTls(
+    allocator: std.mem.Allocator,
+    parsed: ParsedUrl,
+    req_bytes: []const u8,
+    timeout_ms: i32,
+    send_sni: bool,
+) ![]u8 {
+    const fd = try c_api.connectTcp(parsed.host, parsed.port, timeout_ms);
+    defer c_api.closeFd(fd);
+    c_api.setSocketTimeouts(fd, timeout_ms);
+
+    const min_buf = std.crypto.tls.Client.min_buffer_len;
+    const bufs = try allocator.alloc(u8, min_buf * 4);
+    defer allocator.free(bufs);
+
+    var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+    try c_api.fillRandom(&entropy);
+
+    var fd_reader = FdReader.init(fd, bufs[0..min_buf]);
+    var fd_writer = FdWriter.init(fd, bufs[min_buf .. min_buf * 2]);
+
+    var tls_client = std.crypto.tls.Client.init(
+        &fd_reader.interface,
+        &fd_writer.interface,
+        .{
+            .host = if (send_sni) .{ .explicit = parsed.host } else .no_verification,
+            .ca = .no_verification,
+            .read_buffer = bufs[min_buf * 2 .. min_buf * 3],
+            .write_buffer = bufs[min_buf * 3 .. min_buf * 4],
+            .entropy = &entropy,
+            .realtime_now = std.Io.Timestamp.fromNanoseconds(@as(i96, c_api.unixTimestamp()) * 1_000_000_000),
+            .allow_truncation_attacks = true,
+        },
+    ) catch |err| switch (err) {
+        error.CertificateHostMismatch => return error.TlsHostMismatch,
+        else => return error.TlsHandshakeFailed,
+    };
+
+    try tls_client.writer.writeAll(req_bytes);
+    try tls_client.writer.flush();
+    try fd_writer.interface.flush();
 
     var raw_resp: std.ArrayList(u8) = .empty;
-    defer raw_resp.deinit(allocator);
+    errdefer raw_resp.deinit(allocator);
+    var progress: ResponseProgress = .{};
 
-    var hdr_end_opt: ?usize = null;
-    var expected_cl: ?usize = null;
-    var header_chunked = false;
-
-    var tmp: [8192]u8 = undefined;
     while (raw_resp.items.len < 4 * 1024 * 1024) {
-        const n = if (ssl_handle) |ssl|
-            tls_opt.?.readSomeSsl(ssl, &tmp) catch |err| {
-                if (hdr_end_opt != null) break;
-                return err;
-            }
-        else
-            c_api.readSome(fd, &tmp) catch |err| {
-                if (hdr_end_opt != null) break;
-                return err;
+        if (tls_client.reader.bufferedLen() == 0) {
+            tls_client.reader.fillMore() catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ReadFailed => {
+                    if (progress.hdr_end_opt != null) break;
+                    return error.TlsReadFailed;
+                },
             };
+        }
+        const chunk = tls_client.reader.buffered();
+        if (chunk.len == 0) {
+            if (tls_client.received_close_notify) break;
+            continue;
+        }
+        try raw_resp.appendSlice(allocator, chunk);
+        tls_client.reader.tossBuffered();
+        if (progress.inspect(raw_resp.items)) break;
+    }
+
+    _ = tls_client.end() catch {};
+    _ = fd_writer.interface.flush() catch {};
+    return try raw_resp.toOwnedSlice(allocator);
+}
+
+fn executeOpenSsl(
+    allocator: std.mem.Allocator,
+    fb: *const OpenSslFallback,
+    parsed: ParsedUrl,
+    req_bytes: []const u8,
+    timeout_ms: i32,
+) ![]u8 {
+    const fd = try c_api.connectTcp(parsed.host, parsed.port, timeout_ms);
+    defer c_api.closeFd(fd);
+    c_api.setSocketTimeouts(fd, timeout_ms);
+
+    const ssl = fb.ssl_new(fb.ctx) orelse return error.SslInitFailed;
+    defer {
+        _ = fb.ssl_shutdown(ssl);
+        fb.ssl_free(ssl);
+    }
+
+    if (fb.ssl_set_fd(ssl, fd) != 1) return error.SslInitFailed;
+    if (!isIpLiteral(parsed.host)) {
+        const host_z = try allocator.dupeSentinel(u8, parsed.host, 0);
+        defer allocator.free(host_z);
+        _ = fb.ssl_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, @ptrCast(@constCast(host_z.ptr)));
+    }
+    if (fb.ssl_connect(ssl) != 1) return error.TlsHandshakeFailed;
+
+    try fb.writeAllSsl(ssl, req_bytes);
+
+    var raw_resp: std.ArrayList(u8) = .empty;
+    errdefer raw_resp.deinit(allocator);
+    var progress: ResponseProgress = .{};
+    var tmp: [8192]u8 = undefined;
+
+    while (raw_resp.items.len < 4 * 1024 * 1024) {
+        const n = fb.readSomeSsl(ssl, &tmp) catch |err| {
+            if (progress.hdr_end_opt != null) break;
+            return err;
+        };
         if (n == 0) break;
         try raw_resp.appendSlice(allocator, tmp[0..n]);
+        if (progress.inspect(raw_resp.items)) break;
+    }
+    return try raw_resp.toOwnedSlice(allocator);
+}
 
-        if (hdr_end_opt == null) {
-            if (std.mem.indexOf(u8, raw_resp.items, "\r\n\r\n")) |idx| {
-                const he = idx + 4;
-                hdr_end_opt = he;
-                const hslice = raw_resp.items[0..idx];
-                const fe = std.mem.indexOf(u8, hslice, "\r\n") orelse hslice.len;
-                if (fe + 2 <= hslice.len) {
-                    var hlines = std.mem.splitSequence(u8, hslice[fe + 2 ..], "\r\n");
-                    while (hlines.next()) |line| {
-                        if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
-                            const v = std.mem.trim(u8, line["content-length:".len..], " \t");
-                            expected_cl = std.fmt.parseInt(usize, v, 10) catch null;
-                        } else if (std.ascii.startsWithIgnoreCase(line, "transfer-encoding:")) {
-                            const v = std.mem.trim(u8, line["transfer-encoding:".len..], " \t");
-                            if (std.ascii.findIgnoreCase(v, "chunked") != null) {
-                                header_chunked = true;
+fn executePlainHttp(
+    allocator: std.mem.Allocator,
+    parsed: ParsedUrl,
+    req_bytes: []const u8,
+    timeout_ms: i32,
+) ![]u8 {
+    const fd = try c_api.connectTcp(parsed.host, parsed.port, timeout_ms);
+    defer c_api.closeFd(fd);
+    c_api.setSocketTimeouts(fd, timeout_ms);
+    try c_api.writeAll(fd, req_bytes);
+
+    var raw_resp: std.ArrayList(u8) = .empty;
+    errdefer raw_resp.deinit(allocator);
+    var progress: ResponseProgress = .{};
+    var tmp: [8192]u8 = undefined;
+
+    while (raw_resp.items.len < 4 * 1024 * 1024) {
+        const n = c_api.readSome(fd, &tmp) catch |err| {
+            if (progress.hdr_end_opt != null) break;
+            return err;
+        };
+        if (n == 0) break;
+        try raw_resp.appendSlice(allocator, tmp[0..n]);
+        if (progress.inspect(raw_resp.items)) break;
+    }
+    return try raw_resp.toOwnedSlice(allocator);
+}
+
+pub fn request(
+    allocator: std.mem.Allocator,
+    tls_opt: ?*TlsLib,
+    opts: RequestOptions,
+) !HttpResponse {
+    const parsed = try parseUrl(opts.url);
+    const req_bytes = try buildHttpRequest(allocator, parsed, opts);
+    defer allocator.free(req_bytes);
+
+    const raw_resp = if (parsed.is_https) blk: {
+        const use_sni = !isIpLiteral(parsed.host);
+        if (executeZigTls(allocator, parsed, req_bytes, opts.timeout_ms, use_sni)) |bytes| {
+            break :blk bytes;
+        } else |err| switch (err) {
+            error.TlsHostMismatch => {
+                if (executeZigTls(allocator, parsed, req_bytes, opts.timeout_ms, false)) |bytes| {
+                    break :blk bytes;
+                } else |err2| {
+                    if (err2 == error.TlsHandshakeFailed) {
+                        if (tls_opt) |t| {
+                            if (t.getOrOpenFallback()) |fb| {
+                                t.used_openssl_fallback = true;
+                                break :blk try executeOpenSsl(allocator, fb, parsed, req_bytes, opts.timeout_ms);
                             }
                         }
                     }
+                    return err2;
                 }
-            }
+            },
+            error.TlsHandshakeFailed => {
+                if (tls_opt) |t| {
+                    if (t.getOrOpenFallback()) |fb| {
+                        t.used_openssl_fallback = true;
+                        break :blk try executeOpenSsl(allocator, fb, parsed, req_bytes, opts.timeout_ms);
+                    }
+                }
+                return err;
+            },
+            else => return err,
         }
+    } else try executePlainHttp(allocator, parsed, req_bytes, opts.timeout_ms);
+    defer allocator.free(raw_resp);
 
-        if (hdr_end_opt) |he| {
-            if (expected_cl) |cl| {
-                if (raw_resp.items.len >= he + cl) break;
-            } else if (header_chunked) {
-                if (isChunkedComplete(raw_resp.items[he..])) break;
-            }
-        }
-    }
-
-    const hdr_end = hdr_end_opt orelse return error.InvalidHttpResponse;
-    const head = raw_resp.items[0 .. hdr_end - 4];
-    const raw_body = raw_resp.items[hdr_end..];
+    const head_sep = std.mem.indexOf(u8, raw_resp, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const head = raw_resp[0..head_sep];
+    const raw_body = raw_resp[head_sep + 4 ..];
 
     const first_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
     const status_line = head[0..first_end];
@@ -410,6 +653,11 @@ pub fn request(
     errdefer if (content_type) |v| allocator.free(v);
     var set_cookie_twfid: ?[]u8 = null;
     errdefer if (set_cookie_twfid) |v| allocator.free(v);
+    var set_cookies: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (set_cookies.items) |c_str| allocator.free(c_str);
+        set_cookies.deinit(allocator);
+    }
     var is_chunked = false;
     var content_length: ?usize = null;
 
@@ -432,6 +680,9 @@ pub fn request(
                 content_length = std.fmt.parseInt(usize, val, 10) catch null;
             } else if (std.ascii.startsWithIgnoreCase(line, "set-cookie:")) {
                 const val = std.mem.trim(u8, line["set-cookie:".len..], " \t");
+                if (extractCookiePair(val)) |pair| {
+                    try set_cookies.append(allocator, try allocator.dupe(u8, pair));
+                }
                 if (extractCookieValue(val, "TWFID")) |twf| {
                     if (set_cookie_twfid) |old| allocator.free(old);
                     set_cookie_twfid = try allocator.dupe(u8, twf);
@@ -447,17 +698,33 @@ pub fn request(
     else
         try allocator.dupe(u8, raw_body);
 
+    const owned_cookies = if (set_cookies.items.len > 0)
+        try set_cookies.toOwnedSlice(allocator)
+    else blk: {
+        set_cookies.deinit(allocator);
+        break :blk @as([][]u8, &.{});
+    };
+
     return .{
         .status = status_code,
         .content_type = content_type,
         .set_cookie_twfid = set_cookie_twfid,
+        .set_cookies = owned_cookies,
         .body = decoded_body,
     };
 }
 
-fn extractCookieValue(set_cookie_val: []const u8, name: []const u8) ?[]const u8 {
+pub fn extractCookiePair(set_cookie_val: []const u8) ?[]const u8 {
     const semi = std.mem.indexOfScalar(u8, set_cookie_val, ';');
     const pair = std.mem.trim(u8, if (semi) |i| set_cookie_val[0..i] else set_cookie_val, " \t");
+    const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return null;
+    const name = std.mem.trim(u8, pair[0..eq], " \t");
+    if (name.len == 0) return null;
+    return pair;
+}
+
+fn extractCookieValue(set_cookie_val: []const u8, name: []const u8) ?[]const u8 {
+    const pair = extractCookiePair(set_cookie_val) orelse return null;
     const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return null;
     const k = std.mem.trim(u8, pair[0..eq], " \t");
     if (!std.ascii.eqlIgnoreCase(k, name)) return null;
@@ -539,7 +806,15 @@ test "urlEncode and decodeChunkedBody" {
     try std.testing.expectEqualStrings("hello world", decoded);
 }
 
-test "TlsLib opens system libssl" {
+test "extractCookiePair parses name=value before attributes" {
+    try std.testing.expectEqualStrings("sid=abc-123==", extractCookiePair("sid=abc-123==; path=/; HttpOnly").?);
+    try std.testing.expect(extractCookiePair("=invalid") == null);
+    try std.testing.expect(extractCookiePair("noequals") == null);
+}
+
+test "TlsLib initializes pure-Zig TLS without libssl" {
     var tls = try TlsLib.open();
     defer tls.deinit();
+    try std.testing.expect(tls.openssl == null);
+    try std.testing.expect(!tls.used_openssl_fallback);
 }

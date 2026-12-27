@@ -160,7 +160,7 @@ fn parseBackendKindEnv(env: *const EnvLookup) backend_mod.BackendKind {
 
 fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var backend_kind = parseBackendKindEnv(env);
-    var sdk_path = envOr(env, "ATRUST_SDK_PATH", sdk_mod.DEFAULT_SDK_PATH);
+    var core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch sdk_mod.DEFAULT_CORE_PORT;
     var ecagent_port = std.fmt.parseInt(u16, envOr(env, "ECAGENT_PORT", "54530"), 10) catch ec_mod.DEFAULT_ECAGENT_PORT;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -170,9 +170,11 @@ fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []
                 c_api.printErr(alloc, "Unknown backend: {s} (expected atrust or easyconnect)\n", .{args[i]});
                 std.process.exit(2);
             };
+        } else if (std.mem.eql(u8, args[i], "--core-port") and i + 1 < args.len) {
+            i += 1;
+            core_port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--sdk") and i + 1 < args.len) {
             i += 1;
-            sdk_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--ecagent-port") and i + 1 < args.len) {
             i += 1;
             ecagent_port = try std.fmt.parseInt(u16, args[i], 10);
@@ -183,8 +185,8 @@ fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []
     }
 
     const msg = switch (backend_kind) {
-        .atrust => sdk_mod.sdkCheck(alloc, sdk_path) catch |err| {
-            c_api.printErr(alloc, "sdk-check failed for {s}: {s}\n", .{ sdk_path, @errorName(err) });
+        .atrust => sdk_mod.sdkCheck(alloc, core_port) catch |err| {
+            c_api.printErr(alloc, "sdk-check failed for atrust (port {d}): {s}\n", .{ core_port, @errorName(err) });
             std.process.exit(1);
         },
         .easyconnect => ec_mod.check(alloc, ecagent_port) catch |err| {
@@ -206,7 +208,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         .socks_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_SOCKS_PORT", "1080"), 10) catch 1080,
         .http_proxy_listen = envOr(env, "ATRUST_HTTP_PROXY_LISTEN", "127.0.0.1"),
         .http_proxy_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_HTTP_PROXY_PORT", "8118"), 10) catch 8118,
-        .sdk_path = envOr(env, "ATRUST_SDK_PATH", sdk_mod.DEFAULT_SDK_PATH),
+        .core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch sdk_mod.DEFAULT_CORE_PORT,
         .ecagent_port = std.fmt.parseInt(u16, envOr(env, "ECAGENT_PORT", "54530"), 10) catch ec_mod.DEFAULT_ECAGENT_PORT,
         .mock_sdk = std.mem.eql(u8, envOr(env, "ATRUST_MOCK_SDK", "0"), "1"),
         .allow_proxy_without_vpn = std.mem.eql(u8, envOr(env, "ATRUST_ALLOW_PROXY_WITHOUT_VPN", "0"), "1"),
@@ -256,9 +258,11 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         } else if (std.mem.eql(u8, a, "--http-proxy-port") and i + 1 < args.len) {
             i += 1;
             cfg.http_proxy_port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--core-port") and i + 1 < args.len) {
+            i += 1;
+            cfg.core_port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, a, "--sdk") and i + 1 < args.len) {
             i += 1;
-            cfg.sdk_path = args[i];
         } else if (std.mem.eql(u8, a, "--ecagent-port") and i + 1 < args.len) {
             i += 1;
             cfg.ecagent_port = try std.fmt.parseInt(u16, args[i], 10);
@@ -326,7 +330,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
     else if (cfg.backend == .easyconnect)
         "ECAgent HTTPS"
     else
-        cfg.sdk_path;
+        "aTrustCore HTTPS";
 
     c_api.printOut(
         alloc,
@@ -369,6 +373,8 @@ const StatusView = struct {
     socks5_proxy: []const u8 = "",
     http_proxy: []const u8 = "",
     phone_hint: []const u8 = "",
+    captcha_mime: []const u8 = "",
+    captcha_b64: []const u8 = "",
 };
 
 fn parseControlArgs(
@@ -591,6 +597,7 @@ fn cmdCaptcha(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []c
     var token = envOrNull(env, "ATRUST_WEB_TOKEN");
     var fetch_only = false;
     var code: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -603,6 +610,9 @@ fn cmdCaptcha(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []c
             token = args[i];
         } else if (std.mem.eql(u8, a, "--fetch")) {
             fetch_only = true;
+        } else if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
+            i += 1;
+            out_path = args[i];
         } else if (std.mem.eql(u8, a, "--code") and i + 1 < args.len) {
             i += 1;
             code = args[i];
@@ -620,6 +630,35 @@ fn cmdCaptcha(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []c
         if (resp.status >= 400) {
             c_api.printErr(alloc, "HTTP {d}: {s}\n", .{ resp.status, resp.body });
             std.process.exit(1);
+        }
+        if (out_path) |path| {
+            const parsed = std.json.parseFromSlice(StatusView, alloc, resp.body, .{ .ignore_unknown_fields = true }) catch {
+                c_api.printErr(alloc, "Invalid JSON from /api/captcha/fetch\n", .{});
+                std.process.exit(1);
+            };
+            defer parsed.deinit();
+            const b64 = parsed.value.captcha_b64;
+            if (b64.len == 0) {
+                c_api.printErr(alloc, "No captcha image returned: {s}\n", .{parsed.value.message});
+                std.process.exit(1);
+            }
+            const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch {
+                c_api.printErr(alloc, "Invalid base64 captcha image data\n", .{});
+                std.process.exit(1);
+            };
+            const raw_img = try alloc.alloc(u8, dec_len);
+            defer alloc.free(raw_img);
+            std.base64.standard.Decoder.decode(raw_img, b64) catch {
+                c_api.printErr(alloc, "Failed to decode base64 captcha image data\n", .{});
+                std.process.exit(1);
+            };
+            try c_api.writeFileAll(alloc, path, raw_img);
+            c_api.printOut(alloc, "Saved captcha ({s}, {d} bytes) -> {s}\n", .{
+                parsed.value.captcha_mime,
+                raw_img.len,
+                path,
+            });
+            return;
         }
         printReadableStatus(alloc, api_url, resp.body);
         return;
@@ -752,9 +791,9 @@ fn printHelp() void {
         \\  atrust-cli sms [--send | <code>] Request or submit SMS verification code
         \\  atrust-cli totp <6-digit-code>   Submit TOTP code
         \\  atrust-cli radius <token>        Submit Radius token
-        \\  atrust-cli captcha [--fetch | <code>] Fetch or submit graphic captcha
+        \\  atrust-cli captcha [--fetch [--out <path>] | <code>] Fetch or submit graphic captcha
         \\  atrust-cli env                   Print proxy export commands
-        \\  atrust-cli sdk-check [--backend ...] [--sdk ...] [--ecagent-port ...]
+        \\  atrust-cli sdk-check [--backend ...] [--core-port ...] [--ecagent-port ...]
         \\
         \\Serve options:
         \\  --backend <atrust|easyconnect>   VPN backend (default atrust, or ATRUST_BACKEND)
@@ -764,7 +803,7 @@ fn printHelp() void {
         \\  --web-listen <ip> --web-port <p> Web UI bind (default 127.0.0.1:8080)
         \\  --socks-listen <ip> --socks-port <p> SOCKS5 bind (default 127.0.0.1:1080)
         \\  --http-proxy-listen <ip> --http-proxy-port <p> HTTP bind (default 127.0.0.1:8118)
-        \\  --sdk <path>                     Path to libaTrustSDK.so (atrust backend)
+        \\  --core-port <port>               aTrustCore HTTPS port (atrust backend, default 54630)
         \\  --ecagent-port <port>            ECAgent HTTPS port (easyconnect backend, default 54530)
         \\  --mock-sdk                       Run in mock mode (safe for local testing)
         \\  --web-token <secret>             Protect /api/* with X-Auth-Token / Bearer
@@ -806,6 +845,8 @@ test "EnvLookup parses .env lines and preserves process env precedence" {
 }
 
 test {
+    _ = @import("rsa.zig");
+    _ = @import("atrust_portal.zig");
     _ = @import("sdk.zig");
     _ = @import("tls_http.zig");
     _ = @import("easyconnect.zig");

@@ -357,6 +357,27 @@ pub fn printErr(allocator: std.mem.Allocator, comptime fmt: []const u8, args: an
     writeErr(s);
 }
 
+/// Fills `buf` with cryptographically strong uniform random bytes (for TLS key exchange).
+pub fn fillRandom(buf: []u8) error{RandomFailed}!void {
+    var i: usize = 0;
+    while (i < buf.len) {
+        const dst = buf[i..];
+        const n: usize = if (comptime has_darwin_arc4random) blk: {
+            arc4random_buf(dst.ptr, dst.len);
+            break :blk dst.len;
+        } else blk: {
+            const rc = getrandom(dst.ptr, dst.len, 0);
+            if (rc < 0) {
+                if (errnoVal() == @backingInt(c.E.INTR)) continue;
+                return error.RandomFailed;
+            }
+            if (rc == 0) return error.RandomFailed;
+            break :blk @intCast(rc);
+        };
+        i += n;
+    }
+}
+
 /// Fills `buf` with cryptographically strong non-zero random bytes (for PKCS#1 v1.5 padding).
 pub fn fillRandomNonZero(buf: []u8) error{RandomFailed}!void {
     var tmp: [256]u8 = undefined;
@@ -408,4 +429,19 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: 
         }
     }
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn writeFileAll(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+
+    const fp = c.fopen(path_z.ptr, "wb") orelse return error.OpenFailed;
+    defer _ = c.fclose(fp);
+
+    var written: usize = 0;
+    while (written < data.len) {
+        const n = c.fwrite(data.ptr + written, 1, data.len - written, fp);
+        if (n == 0) return error.WriteFailed;
+        written += n;
+    }
 }

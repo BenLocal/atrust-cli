@@ -1,8 +1,8 @@
 const std = @import("std");
 const c_api = @import("c_api.zig");
-const c = c_api.c;
+const atrust_portal = @import("atrust_portal.zig");
 
-pub const DEFAULT_SDK_PATH = "/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so";
+pub const DEFAULT_CORE_PORT: u16 = atrust_portal.DEFAULT_CORE_PORT;
 
 pub const AuthType = enum(i32) {
     ok = 0,
@@ -11,7 +11,7 @@ pub const AuthType = enum(i32) {
     common = 3,
     radius = 4,
     totp = 5,
-    captcha = 100, // local / common_http_request pre-auth challenge
+    captcha = 100,
     unsupported = 0xff,
 
     pub fn fromRaw(raw: i32) AuthType {
@@ -89,126 +89,6 @@ pub const CaptchaFetchResult = struct {
     }
 };
 
-pub const HttpResp = struct {
-    rc: i32,
-    http_code: i32 = 0,
-    headers: ?[]u8 = null,
-    body: ?[]u8 = null,
-    error_message: ?[]u8 = null,
-
-    pub fn deinit(self: *HttpResp, allocator: std.mem.Allocator) void {
-        if (self.headers) |s| allocator.free(s);
-        if (self.body) |s| allocator.free(s);
-        if (self.error_message) |s| allocator.free(s);
-    }
-};
-
-// Verified C ABI layouts from /usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so (2.5.16.50)
-const StatusOut = extern struct {
-    user_status: i32,
-    tunnel_status: i32,
-};
-
-const FetchSmsOut = extern struct {
-    countdown: i32,
-    phone: [516]u8,
-};
-
-const SmsAuthOut = extern struct {
-    phone: [20]u8,
-    _pad: [4]u8,
-    msg: ?[*:0]const u8,
-};
-
-const CommonErrorOut = extern struct {
-    err_code: i32,
-    _pad: i32,
-    msg: ?[*:0]const u8,
-};
-
-const CommonHttpOut = extern struct {
-    http_code: i32,
-    _pad: i32,
-    headers: ?[*:0]const u8,
-    body: ?[*:0]const u8,
-};
-
-const FnInitial = *const fn ([*:0]const u8) callconv(.c) c_int;
-const FnUninitial = *const fn () callconv(.c) void;
-const FnFree = *const fn (?*anyopaque) callconv(.c) void;
-const FnErrorString = *const fn (c_int) callconv(.c) [*:0]const u8;
-const FnGetCssdkVersion = *const fn ([*]u8) callconv(.c) void;
-const FnQueryStatus = *const fn (*?*anyopaque) callconv(.c) c_int;
-const FnLoginPwd = *const fn ([*:0]const u8, [*:0]const u8, u8, *c_int, *?*anyopaque) callconv(.c) c_int;
-const FnFetchSms = *const fn (*?*anyopaque) callconv(.c) c_int;
-const FnLoginSms = *const fn ([*:0]const u8, *c_int, *?*anyopaque) callconv(.c) c_int;
-const FnLoginTotp = *const fn ([*:0]const u8, *c_int, *?*anyopaque) callconv(.c) c_int;
-const FnLoginRadius = *const fn ([*:0]const u8, *c_int, *?*anyopaque) callconv(.c) c_int;
-const FnLoginCommon = *const fn ([*:0]const u8, *c_int, *?*anyopaque) callconv(.c) c_int;
-const FnLogout = *const fn () callconv(.c) c_int;
-const FnCommonHttpRequest = *const fn ([*:0]const u8, [*:0]const u8, *?*anyopaque) callconv(.c) c_int;
-
-const RealSdk = struct {
-    handle: *anyopaque,
-    atrust_initial: FnInitial,
-    atrust_uninitial: FnUninitial,
-    atrust_free: FnFree,
-    atrust_error_string: FnErrorString,
-    atrust_get_cssdk_version: FnGetCssdkVersion,
-    atrust_sync_query_status: FnQueryStatus,
-    atrust_sync_login_by_pwd: FnLoginPwd,
-    atrust_sync_fetch_sms: FnFetchSms,
-    atrust_sync_login_by_sms: FnLoginSms,
-    atrust_sync_login_by_totp: FnLoginTotp,
-    atrust_sync_login_by_radius: FnLoginRadius,
-    atrust_sync_login: FnLoginCommon,
-    atrust_sync_logout: FnLogout,
-    atrust_common_http_request: FnCommonHttpRequest,
-    initialized_server: ?[]u8 = null,
-
-    fn loadSymbol(comptime T: type, handle: *anyopaque, sym_name: [*:0]const u8) !T {
-        const ptr = c.dlsym(handle, sym_name) orelse return error.MissingSymbol;
-        return @ptrCast(@alignCast(ptr));
-    }
-
-    fn open(path: []const u8, allocator: std.mem.Allocator) !RealSdk {
-        const path_z = try allocator.dupeSentinel(u8, path, 0);
-        defer allocator.free(path_z);
-
-        const handle = c.dlopen(path_z.ptr, c_api.RTLD_NOW_GLOBAL) orelse {
-            return error.DlopenFailed;
-        };
-        errdefer _ = c.dlclose(handle);
-
-        return .{
-            .handle = handle,
-            .atrust_initial = try loadSymbol(FnInitial, handle, "atrust_initial"),
-            .atrust_uninitial = try loadSymbol(FnUninitial, handle, "atrust_uninitial"),
-            .atrust_free = try loadSymbol(FnFree, handle, "atrust_free"),
-            .atrust_error_string = try loadSymbol(FnErrorString, handle, "atrust_error_string"),
-            .atrust_get_cssdk_version = try loadSymbol(FnGetCssdkVersion, handle, "atrust_get_cssdk_version"),
-            .atrust_sync_query_status = try loadSymbol(FnQueryStatus, handle, "atrust_sync_query_status"),
-            .atrust_sync_login_by_pwd = try loadSymbol(FnLoginPwd, handle, "atrust_sync_login_by_pwd"),
-            .atrust_sync_fetch_sms = try loadSymbol(FnFetchSms, handle, "atrust_sync_fetch_sms"),
-            .atrust_sync_login_by_sms = try loadSymbol(FnLoginSms, handle, "atrust_sync_login_by_sms"),
-            .atrust_sync_login_by_totp = try loadSymbol(FnLoginTotp, handle, "atrust_sync_login_by_totp"),
-            .atrust_sync_login_by_radius = try loadSymbol(FnLoginRadius, handle, "atrust_sync_login_by_radius"),
-            .atrust_sync_login = try loadSymbol(FnLoginCommon, handle, "atrust_sync_login"),
-            .atrust_sync_logout = try loadSymbol(FnLogout, handle, "atrust_sync_logout"),
-            .atrust_common_http_request = try loadSymbol(FnCommonHttpRequest, handle, "atrust_common_http_request"),
-        };
-    }
-
-    fn close(self: *RealSdk, allocator: std.mem.Allocator) void {
-        if (self.initialized_server) |s| {
-            self.atrust_uninitial();
-            allocator.free(s);
-            self.initialized_server = null;
-        }
-        _ = c.dlclose(self.handle);
-    }
-};
-
 const MockScenario = enum {
     direct,
     sms,
@@ -250,11 +130,11 @@ const MockSdk = struct {
 };
 
 pub const Sdk = union(enum) {
-    real: RealSdk,
+    real: atrust_portal.AtrustPortal,
     mock: MockSdk,
 
-    pub fn initReal(path: []const u8, allocator: std.mem.Allocator) !Sdk {
-        return .{ .real = try RealSdk.open(path, allocator) };
+    pub fn initReal(core_port: u16) !Sdk {
+        return .{ .real = try atrust_portal.AtrustPortal.init(core_port) };
     }
 
     pub fn initMock() Sdk {
@@ -263,7 +143,7 @@ pub const Sdk = union(enum) {
 
     pub fn deinit(self: *Sdk, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .real => |*r| r.close(allocator),
+            .real => |*r| r.deinit(allocator),
             .mock => |*m| m.deinit(allocator),
         }
     }
@@ -273,76 +153,15 @@ pub const Sdk = union(enum) {
     }
 
     pub fn cssdkVersion(self: *const Sdk, allocator: std.mem.Allocator) ![]u8 {
-        switch (self.*) {
-            .real => |r| {
-                var buf: [128]u8 = @splat(0);
-                r.atrust_get_cssdk_version(&buf);
-                const slice = std.mem.sliceTo(&buf, 0);
-                return try allocator.dupe(u8, slice);
-            },
-            .mock => return try allocator.dupe(u8, "mock-cssdk-2.5.16.50"),
-        }
-    }
-
-    pub fn errorString(self: *const Sdk, allocator: std.mem.Allocator, code: i32) ![]u8 {
-        switch (self.*) {
-            .real => |r| {
-                const ptr = r.atrust_error_string(@intCast(code));
-                return try allocator.dupe(u8, std.mem.span(ptr));
-            },
-            .mock => {
-                const msg: []const u8 = switch (code) {
-                    0 => "OK",
-                    -2 => "invalid server address",
-                    10001 => "invalid credentials or verification code",
-                    10002 => "captcha verification required",
-                    10003 => "captcha code mismatch",
-                    else => "mock sdk error",
-                };
-                return try allocator.dupe(u8, msg);
-            },
-        }
-    }
-
-    pub fn ensureInitial(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) !i32 {
-        if (server.len == 0) return -2;
-        switch (self.*) {
-            .real => |*r| {
-                if (r.initialized_server) |cur| {
-                    if (std.mem.eql(u8, cur, server)) return 0;
-                    r.atrust_uninitial();
-                    allocator.free(cur);
-                    r.initialized_server = null;
-                }
-                const server_z = try allocator.dupeSentinel(u8, server, 0);
-                defer allocator.free(server_z);
-                const rc: i32 = @intCast(r.atrust_initial(server_z.ptr));
-                if (rc == 0) {
-                    r.initialized_server = try allocator.dupe(u8, server);
-                }
-                return rc;
-            },
-            .mock => |*m| {
-                if (m.initialized_server) |cur| {
-                    if (std.mem.eql(u8, cur, server)) return 0;
-                    allocator.free(cur);
-                    m.initialized_server = null;
-                }
-                m.initialized_server = try allocator.dupe(u8, server);
-                return 0;
-            },
-        }
+        return switch (self.*) {
+            .real => |*r| try r.version(allocator),
+            .mock => try allocator.dupe(u8, "mock-atrust-core-https"),
+        };
     }
 
     pub fn resetSession(self: *Sdk, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .real => |*r| {
-                if (r.initialized_server) |cur| {
-                    r.atrust_uninitial();
-                    allocator.free(cur);
-                    r.initialized_server = null;
-                }
-            },
+            .real => |*r| r.resetAuthState(allocator),
             .mock => |*m| {
                 if (m.initialized_server) |cur| {
                     allocator.free(cur);
@@ -358,43 +177,28 @@ pub const Sdk = union(enum) {
 
     pub fn queryStatus(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) !StatusSnapshot {
         switch (self.*) {
-            .real => |*r| {
-                if (server.len > 0) {
-                    const init_rc = try self.ensureInitial(allocator, server);
-                    if (init_rc != 0) {
-                        return .{ .sdk_code = init_rc };
-                    }
-                } else if (r.initialized_server == null) {
-                    return .{ .sdk_code = -2 };
-                }
-
-                var out: ?*anyopaque = null;
-                const rc: i32 = @intCast(r.atrust_sync_query_status(&out));
-                defer if (out) |p| r.atrust_free(p);
-                if (rc == 0) {
-                    if (out) |p| {
-                        const st: *const StatusOut = @ptrCast(@alignCast(p));
-                        return .{
-                            .sdk_code = 0,
-                            .user_status = st.user_status,
-                            .tunnel_status = st.tunnel_status,
-                            .connected = st.tunnel_status == 2,
-                        };
-                    }
-                }
-                return .{ .sdk_code = rc };
-            },
-            .mock => |m| {
+            .real => |*r| return try r.queryStatus(allocator, server),
+            .mock => |*m| {
                 if (server.len > 0 and m.initialized_server == null) {
-                    _ = try self.ensureInitial(allocator, server);
+                    m.initialized_server = try allocator.dupe(u8, server);
                 }
                 return .{
                     .sdk_code = 0,
-                    .user_status = self.mock.user_status,
-                    .tunnel_status = self.mock.tunnel_status,
-                    .connected = self.mock.connected,
+                    .user_status = m.user_status,
+                    .tunnel_status = m.tunnel_status,
+                    .connected = m.connected,
                 };
             },
+        }
+    }
+
+    fn waitForTunnelReady(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) void {
+        if (server.len == 0) return;
+        var attempt: usize = 0;
+        while (attempt < 20) : (attempt += 1) {
+            const snap = self.queryStatus(allocator, server) catch return;
+            if (snap.connected) return;
+            c_api.sleepMs(250);
         }
     }
 
@@ -406,37 +210,26 @@ pub const Sdk = union(enum) {
         password: []const u8,
         skip_secondary: bool,
     ) !LoginResult {
-        const init_rc = try self.ensureInitial(allocator, server);
-        if (init_rc != 0) {
-            return .{
-                .rc = init_rc,
-                .next_auth = .unsupported,
-                .error_message = try self.errorString(allocator, init_rc),
-            };
-        }
-
         switch (self.*) {
-            .real => |r| {
-                const user_z = try allocator.dupeSentinel(u8, username, 0);
-                defer allocator.free(user_z);
-                const pass_z = try allocator.dupeSentinel(u8, password, 0);
-                defer allocator.free(pass_z);
-
-                var next_raw: c_int = 0;
-                var out: ?*anyopaque = null;
-                const rc: i32 = @intCast(r.atrust_sync_login_by_pwd(
-                    user_z.ptr,
-                    pass_z.ptr,
-                    if (skip_secondary) 1 else 0,
-                    &next_raw,
-                    &out,
-                ));
-                defer if (out) |p| r.atrust_free(p);
-
-                const next_auth = AuthType.fromRaw(@intCast(next_raw));
-                return try self.buildRealLoginResult(allocator, rc, next_auth, out);
+            .real => |*r| {
+                const res = try r.loginByPwd(allocator, server, username, password, skip_secondary);
+                if (res.rc == 0 and res.next_auth == .ok) {
+                    self.waitForTunnelReady(allocator, server);
+                }
+                return res;
             },
             .mock => |*m| {
+                if (server.len == 0) {
+                    return .{
+                        .rc = -2,
+                        .next_auth = .unsupported,
+                        .error_message = try allocator.dupe(u8, "invalid server address"),
+                    };
+                }
+                if (m.initialized_server == null or !std.mem.eql(u8, m.initialized_server.?, server)) {
+                    if (m.initialized_server) |old| allocator.free(old);
+                    m.initialized_server = try allocator.dupe(u8, server);
+                }
                 if (username.len == 0 or password.len == 0) {
                     return .{
                         .rc = 10001,
@@ -451,7 +244,7 @@ pub const Sdk = union(enum) {
 
                 if (m.scenario == .captcha_then_sms and !m.captcha_solved) {
                     return .{
-                        .rc = 10002,
+                        .rc = 75500000,
                         .next_auth = .captcha,
                         .error_message = try allocator.dupe(u8, "graphCheckCodeEnable: captcha required before password login"),
                     };
@@ -504,27 +297,7 @@ pub const Sdk = union(enum) {
 
     pub fn fetchSms(self: *Sdk, allocator: std.mem.Allocator) !SmsFetchResult {
         switch (self.*) {
-            .real => |r| {
-                var out: ?*anyopaque = null;
-                const rc: i32 = @intCast(r.atrust_sync_fetch_sms(&out));
-                defer if (out) |p| r.atrust_free(p);
-                if (rc == 0) {
-                    if (out) |p| {
-                        const s: *const FetchSmsOut = @ptrCast(@alignCast(p));
-                        const phone_slice = std.mem.sliceTo(&s.phone, 0);
-                        return .{
-                            .rc = 0,
-                            .countdown = s.countdown,
-                            .phone_hint = if (phone_slice.len > 0) try allocator.dupe(u8, phone_slice) else null,
-                        };
-                    }
-                    return .{ .rc = 0 };
-                }
-                return .{
-                    .rc = rc,
-                    .error_message = try self.errorString(allocator, rc),
-                };
-            },
+            .real => |*r| return try r.portalFetchSms(allocator),
             .mock => |*m| {
                 m.sms_sent_count += 1;
                 return .{
@@ -536,16 +309,21 @@ pub const Sdk = union(enum) {
         }
     }
 
+    fn waitRealSecondaryReady(self: *Sdk, allocator: std.mem.Allocator) void {
+        const srv = switch (self.*) {
+            .real => |*r| if (r.server_url) |s| allocator.dupe(u8, s) catch return else return,
+            .mock => return,
+        };
+        defer allocator.free(srv);
+        self.waitForTunnelReady(allocator, srv);
+    }
+
     pub fn loginBySms(self: *Sdk, allocator: std.mem.Allocator, code: []const u8) !LoginResult {
         switch (self.*) {
-            .real => |r| {
-                const code_z = try allocator.dupeSentinel(u8, code, 0);
-                defer allocator.free(code_z);
-                var next_raw: c_int = 0;
-                var out: ?*anyopaque = null;
-                const rc: i32 = @intCast(r.atrust_sync_login_by_sms(code_z.ptr, &next_raw, &out));
-                defer if (out) |p| r.atrust_free(p);
-                return try self.buildRealLoginResult(allocator, rc, AuthType.fromRaw(@intCast(next_raw)), out);
+            .real => |*r| {
+                const res = try r.portalLoginBySms(allocator, code);
+                if (res.rc == 0 and res.next_auth == .ok) self.waitRealSecondaryReady(allocator);
+                return res;
             },
             .mock => |*m| {
                 if (!std.mem.eql(u8, code, m.expected_sms)) {
@@ -570,14 +348,10 @@ pub const Sdk = union(enum) {
 
     pub fn loginByTotp(self: *Sdk, allocator: std.mem.Allocator, token: []const u8) !LoginResult {
         switch (self.*) {
-            .real => |r| {
-                const token_z = try allocator.dupeSentinel(u8, token, 0);
-                defer allocator.free(token_z);
-                var next_raw: c_int = 0;
-                var out: ?*anyopaque = null;
-                const rc: i32 = @intCast(r.atrust_sync_login_by_totp(token_z.ptr, &next_raw, &out));
-                defer if (out) |p| r.atrust_free(p);
-                return try self.buildRealLoginResult(allocator, rc, AuthType.fromRaw(@intCast(next_raw)), out);
+            .real => |*r| {
+                const res = try r.portalLoginByTotp(allocator, token);
+                if (res.rc == 0 and res.next_auth == .ok) self.waitRealSecondaryReady(allocator);
+                return res;
             },
             .mock => |*m| {
                 if (!std.mem.eql(u8, token, m.expected_totp)) {
@@ -601,14 +375,10 @@ pub const Sdk = union(enum) {
 
     pub fn loginByRadius(self: *Sdk, allocator: std.mem.Allocator, token: []const u8) !LoginResult {
         switch (self.*) {
-            .real => |r| {
-                const token_z = try allocator.dupeSentinel(u8, token, 0);
-                defer allocator.free(token_z);
-                var next_raw: c_int = 0;
-                var out: ?*anyopaque = null;
-                const rc: i32 = @intCast(r.atrust_sync_login_by_radius(token_z.ptr, &next_raw, &out));
-                defer if (out) |p| r.atrust_free(p);
-                return try self.buildRealLoginResult(allocator, rc, AuthType.fromRaw(@intCast(next_raw)), out);
+            .real => |*r| {
+                const res = try r.portalLoginByRadius(allocator, token);
+                if (res.rc == 0 and res.next_auth == .ok) self.waitRealSecondaryReady(allocator);
+                return res;
             },
             .mock => |*m| {
                 if (!std.mem.eql(u8, token, m.expected_radius)) {
@@ -632,27 +402,7 @@ pub const Sdk = union(enum) {
 
     pub fn fetchCaptcha(self: *Sdk, allocator: std.mem.Allocator, server: []const u8) !CaptchaFetchResult {
         switch (self.*) {
-            .real => {
-                if (server.len > 0) {
-                    _ = try self.ensureInitial(allocator, server);
-                }
-                var resp = try self.commonHttpRequest(allocator, "/passport/v1/public/checkCode", "{}");
-                defer resp.deinit(allocator);
-                if (resp.rc != 0) {
-                    return .{
-                        .rc = resp.rc,
-                        .mime = try allocator.dupe(u8, ""),
-                        .image_data = try allocator.dupe(u8, ""),
-                        .error_message = if (resp.error_message) |m| try allocator.dupe(u8, m) else null,
-                    };
-                }
-                const body = resp.body orelse "";
-                return .{
-                    .rc = 0,
-                    .mime = try allocator.dupe(u8, "application/json"),
-                    .image_data = try allocator.dupe(u8, body),
-                };
-            },
+            .real => |*r| return try r.fetchCaptcha(allocator, server),
             .mock => |*m| {
                 m.captcha_seq += 1;
                 const svg = try std.fmt.allocPrint(
@@ -683,22 +433,7 @@ pub const Sdk = union(enum) {
 
     pub fn checkCaptcha(self: *Sdk, allocator: std.mem.Allocator, code: []const u8) !LoginResult {
         switch (self.*) {
-            .real => {
-                var payload: std.ArrayList(u8) = .empty;
-                defer payload.deinit(allocator);
-                try payload.appendSlice(allocator, "{\"graphCheckCode\":");
-                try appendJsonString(&payload, allocator, code);
-                try payload.appendSlice(allocator, "}");
-                var resp = try self.commonHttpRequest(allocator, "/passport/v1/user/checkCode", payload.items);
-                defer resp.deinit(allocator);
-                const ok_http = resp.rc == 0 and resp.http_code >= 200 and resp.http_code < 300;
-                return .{
-                    .rc = if (ok_http) 0 else if (resp.rc != 0) resp.rc else resp.http_code,
-                    .next_auth = if (ok_http) .password else .captcha,
-                    .ticket_or_data = if (resp.body) |b| try allocator.dupe(u8, b) else null,
-                    .error_message = if (resp.error_message) |e| try allocator.dupe(u8, e) else null,
-                };
-            },
+            .real => |*r| return try r.queueCaptcha(allocator, code),
             .mock => |*m| {
                 if (!std.mem.eql(u8, code, m.expected_captcha)) {
                     return .{
@@ -717,9 +452,9 @@ pub const Sdk = union(enum) {
         }
     }
 
-    pub fn logout(self: *Sdk) i32 {
+    pub fn logout(self: *Sdk, allocator: std.mem.Allocator) i32 {
         switch (self.*) {
-            .real => |r| return @intCast(r.atrust_sync_logout()),
+            .real => |*r| return r.logout(allocator),
             .mock => |*m| {
                 m.connected = false;
                 m.user_status = 0;
@@ -729,132 +464,10 @@ pub const Sdk = union(enum) {
             },
         }
     }
-
-    pub fn commonHttpRequest(self: *Sdk, allocator: std.mem.Allocator, url: []const u8, body: []const u8) !HttpResp {
-        switch (self.*) {
-            .real => |r| {
-                const url_z = try allocator.dupeSentinel(u8, url, 0);
-                defer allocator.free(url_z);
-                const body_z = try allocator.dupeSentinel(u8, body, 0);
-                defer allocator.free(body_z);
-
-                var out: ?*anyopaque = null;
-                const rc: i32 = @intCast(r.atrust_common_http_request(url_z.ptr, body_z.ptr, &out));
-                defer if (out) |p| r.atrust_free(p);
-
-                if (rc == 0) {
-                    if (out) |p| {
-                        const res: *const CommonHttpOut = @ptrCast(@alignCast(p));
-                        return .{
-                            .rc = 0,
-                            .http_code = res.http_code,
-                            .headers = if (res.headers) |h| try allocator.dupe(u8, std.mem.span(h)) else null,
-                            .body = if (res.body) |b| try allocator.dupe(u8, std.mem.span(b)) else null,
-                        };
-                    }
-                    return .{ .rc = 0 };
-                }
-                return .{
-                    .rc = rc,
-                    .error_message = try self.errorString(allocator, rc),
-                };
-            },
-            .mock => {
-                return .{
-                    .rc = 0,
-                    .http_code = 200,
-                    .body = try allocator.dupe(u8, "{\"code\":0,\"msg\":\"mock ok\"}"),
-                };
-            },
-        }
-    }
-
-    fn buildRealLoginResult(
-        self: *const Sdk,
-        allocator: std.mem.Allocator,
-        rc: i32,
-        next_auth: AuthType,
-        out: ?*anyopaque,
-    ) !LoginResult {
-        var result: LoginResult = .{
-            .rc = rc,
-            .next_auth = next_auth,
-        };
-        if (rc != 0) {
-            if (out) |p| {
-                const err_out: *const CommonErrorOut = @ptrCast(@alignCast(p));
-                if (err_out.msg) |m| {
-                    const msg_slice = std.mem.span(m);
-                    if (msg_slice.len > 0) {
-                        result.error_message = try allocator.dupe(u8, msg_slice);
-                    }
-                }
-            }
-            if (result.error_message == null) {
-                result.error_message = try self.errorString(allocator, rc);
-            }
-            if (result.error_message) |msg| {
-                if (std.ascii.findIgnoreCase(msg, "checkcode") != null or
-                    std.ascii.findIgnoreCase(msg, "captcha") != null)
-                {
-                    result.next_auth = .captcha;
-                }
-            }
-            return result;
-        }
-        if (out) |p| {
-            switch (next_auth) {
-                .ok => {
-                    const s = std.mem.span(@as([*:0]const u8, @ptrCast(p)));
-                    result.ticket_or_data = try allocator.dupe(u8, s);
-                },
-                .sms => {
-                    const sms_out: *const SmsAuthOut = @ptrCast(@alignCast(p));
-                    const phone = std.mem.sliceTo(&sms_out.phone, 0);
-                    if (phone.len > 0) {
-                        result.phone_hint = try allocator.dupe(u8, phone);
-                    }
-                    if (sms_out.msg) |msg| {
-                        const msg_slice = std.mem.span(msg);
-                        if (msg_slice.len > 0 and result.error_message == null) {
-                            result.error_message = try allocator.dupe(u8, msg_slice);
-                        }
-                    }
-                },
-                else => {},
-            }
-        }
-        return result;
-    }
 };
 
-fn appendJsonString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    try out.append(allocator, '"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            else => if (ch < 0x20) {
-                const esc = try std.fmt.allocPrint(allocator, "\\u{x:0>4}", .{ch});
-                defer allocator.free(esc);
-                try out.appendSlice(allocator, esc);
-            } else {
-                try out.append(allocator, ch);
-            },
-        }
-    }
-    try out.append(allocator, '"');
-}
-
-pub fn sdkCheck(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    var sdk = try Sdk.initReal(path, allocator);
-    defer sdk.deinit(allocator);
-    const ver = try sdk.cssdkVersion(allocator);
-    defer allocator.free(ver);
-    return try std.fmt.allocPrint(allocator, "dlopen=OK symbols=14 cssdk_version={s}", .{ver});
+pub fn sdkCheck(allocator: std.mem.Allocator, core_port: u16) ![]u8 {
+    return try atrust_portal.check(allocator, core_port);
 }
 
 test "mock sdk login flows" {

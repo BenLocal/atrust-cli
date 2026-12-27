@@ -47,7 +47,7 @@ pub const Config = struct {
     socks_port: u16 = 1080,
     http_proxy_listen: []const u8 = "127.0.0.1",
     http_proxy_port: u16 = 8118,
-    sdk_path: []const u8 = sdk_mod.DEFAULT_SDK_PATH,
+    core_port: u16 = sdk_mod.DEFAULT_CORE_PORT,
     ecagent_port: u16 = 54530,
     mock_sdk: bool = false,
     allow_proxy_without_vpn: bool = false,
@@ -126,9 +126,8 @@ pub const AppState = struct {
         var backend = try backend_mod.Backend.init(
             cfg.backend,
             cfg.mock_sdk,
-            cfg.sdk_path,
+            cfg.core_port,
             cfg.ecagent_port,
-            allocator,
         );
         errdefer backend.deinit(allocator);
 
@@ -798,7 +797,7 @@ fn sendWebhookWorker(allocator: std.mem.Allocator, url: []u8, payload: []u8) voi
     if (std.mem.startsWith(u8, url, "https://")) {
         tls_opt = tls_http.TlsLib.open() catch return;
     }
-    const tls_ptr: ?*const tls_http.TlsLib = if (tls_opt) |*t| t else null;
+    const tls_ptr: ?*tls_http.TlsLib = if (tls_opt) |*t| t else null;
 
     var resp = tls_http.request(allocator, tls_ptr, .{
         .method = "POST",

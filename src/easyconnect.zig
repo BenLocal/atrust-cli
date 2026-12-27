@@ -2,6 +2,9 @@ const std = @import("std");
 const c_api = @import("c_api.zig");
 const sdk_mod = @import("sdk.zig");
 const tls_http = @import("tls_http.zig");
+const rsa = @import("rsa.zig");
+
+pub const rsaEncryptHex = rsa.rsaEncryptHex;
 
 pub const DEFAULT_ECAGENT_PORT: u16 = 54530;
 pub const EC_MD5_SALT = "__md5_salt_for_ecagent_session__";
@@ -15,107 +18,6 @@ pub fn md5Hex(input: []const u8) [32]u8 {
         out[idx * 2] = hex_chars[b >> 4];
         out[idx * 2 + 1] = hex_chars[b & 0x0f];
     }
-    return out;
-}
-
-/// Encrypts `plaintext` with PKCS#1 v1.5 Type-2 padding using the hex-encoded RSA modulus
-/// and public exponent, matching Sangfor `RSAKey.encrypt` / `FixEncryptLength` in `rsa.js`.
-pub fn rsaEncryptHex(
-    allocator: std.mem.Allocator,
-    modulus_hex: []const u8,
-    exponent: u64,
-    plaintext: []const u8,
-) ![]u8 {
-    if (modulus_hex.len == 0 or exponent == 0) return error.InvalidRsaKey;
-
-    var n = try std.math.big.int.Managed.init(allocator);
-    defer n.deinit();
-    try n.setString(16, modulus_hex);
-
-    const bits = n.bitCountAbs();
-    if (bits < 64) return error.InvalidRsaKey;
-    const mod_bytes = (bits + 7) / 8;
-    if (mod_bytes < plaintext.len + 11) return error.PlaintextTooLongForRsa;
-
-    const padded = try allocator.alloc(u8, mod_bytes);
-    defer {
-        @memset(padded, 0);
-        allocator.free(padded);
-    }
-    padded[0] = 0x00;
-    padded[1] = 0x02;
-    const pad_len = mod_bytes - 3 - plaintext.len;
-    try c_api.fillRandomNonZero(padded[2 .. 2 + pad_len]);
-    padded[2 + pad_len] = 0x00;
-    @memcpy(padded[3 + pad_len ..], plaintext);
-
-    const hex_chars = "0123456789abcdef";
-    const padded_hex = try allocator.alloc(u8, padded.len * 2);
-    defer {
-        @memset(padded_hex, 0);
-        allocator.free(padded_hex);
-    }
-    for (padded, 0..) |b, idx| {
-        padded_hex[idx * 2] = hex_chars[b >> 4];
-        padded_hex[idx * 2 + 1] = hex_chars[b & 0x0f];
-    }
-
-    var m = try std.math.big.int.Managed.init(allocator);
-    defer m.deinit();
-    try m.setString(16, padded_hex);
-
-    var res = try std.math.big.int.Managed.init(allocator);
-    defer res.deinit();
-    try res.set(1);
-
-    var base = try std.math.big.int.Managed.init(allocator);
-    defer base.deinit();
-    try base.copy(m.toConst());
-
-    var q = try std.math.big.int.Managed.init(allocator);
-    defer q.deinit();
-    var tmp = try std.math.big.int.Managed.init(allocator);
-    defer tmp.deinit();
-    var rem = try std.math.big.int.Managed.init(allocator);
-    defer rem.deinit();
-
-    // Reduce base mod n once in case m >= n (normally m < n since padded[0] == 0x00).
-    try std.math.big.int.Managed.divFloor(&q, &rem, &base, &n);
-    try base.copy(rem.toConst());
-
-    var e = exponent;
-    while (e > 0) {
-        if ((e & 1) == 1) {
-            try tmp.mul(&res, &base);
-            try std.math.big.int.Managed.divFloor(&q, &rem, &tmp, &n);
-            try res.copy(rem.toConst());
-        }
-        e >>= 1;
-        if (e > 0) {
-            try tmp.mul(&base, &base);
-            try std.math.big.int.Managed.divFloor(&q, &rem, &tmp, &n);
-            try base.copy(rem.toConst());
-        }
-    }
-
-    const raw_hex = try res.toString(allocator, 16, .lower);
-    defer allocator.free(raw_hex);
-
-    const targets = [_]usize{ 128, 256, 512, 1024, 2048, 4096 };
-    var target_len = raw_hex.len;
-    for (targets) |t| {
-        if (raw_hex.len <= t) {
-            target_len = t;
-            break;
-        }
-    }
-    if (target_len == raw_hex.len) {
-        return try allocator.dupe(u8, raw_hex);
-    }
-    const out = try allocator.alloc(u8, target_len);
-    const zeros = target_len - raw_hex.len;
-    @memset(out[0..zeros], '0');
-    @memcpy(out[zeros..], raw_hex);
     return out;
 }
 
@@ -410,7 +312,7 @@ const EasyConnectReal = struct {
     }
 
     fn ecAgentCallRaw(
-        self: *const EasyConnectReal,
+        self: *EasyConnectReal,
         allocator: std.mem.Allocator,
         port: u16,
         op: []const u8,
@@ -450,7 +352,7 @@ const EasyConnectReal = struct {
     }
 
     fn ecAgentParseResult(
-        self: *const EasyConnectReal,
+        self: *EasyConnectReal,
         allocator: std.mem.Allocator,
         port: u16,
         op: []const u8,
@@ -488,7 +390,7 @@ const EasyConnectReal = struct {
         return error.EcAgentNotRunning;
     }
 
-    fn probeEcAgentPort(self: *const EasyConnectReal, allocator: std.mem.Allocator, port: u16) bool {
+    fn probeEcAgentPort(self: *EasyConnectReal, allocator: std.mem.Allocator, port: u16) bool {
         var parsed = self.ecAgentParseResult(allocator, port, "DetectECAgent", &.{}, 1_500) catch return false;
         defer parsed.deinit();
         return parsed.value.result != null;
@@ -574,7 +476,7 @@ const EasyConnectReal = struct {
     }
 
     fn ecAgentExpectOk(
-        self: *const EasyConnectReal,
+        self: *EasyConnectReal,
         allocator: std.mem.Allocator,
         port: u16,
         op: []const u8,
@@ -1595,10 +1497,11 @@ pub fn check(allocator: std.mem.Allocator, ecagent_port: u16) ![]u8 {
     defer ec.deinit(allocator);
 
     const detected = ec.detectEcAgent(allocator) catch null;
+    const tls_tag = if (ec.tls.used_openssl_fallback) "zig-native+libssl" else "zig-native";
     if (detected) |p| {
-        return try std.fmt.allocPrint(allocator, "libssl=OK backend=easyconnect ecagent=OK port={d}", .{p});
+        return try std.fmt.allocPrint(allocator, "tls={s} backend=easyconnect ecagent=OK port={d}", .{ tls_tag, p });
     }
-    return try std.fmt.allocPrint(allocator, "libssl=OK backend=easyconnect ecagent=not_listening(probed {d})", .{ecagent_port});
+    return try std.fmt.allocPrint(allocator, "tls={s} backend=easyconnect ecagent=not_listening(probed {d})", .{ tls_tag, ecagent_port });
 }
 
 test "md5Hex matches standard and ecagent token salt" {

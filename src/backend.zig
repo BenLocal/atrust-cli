@@ -27,16 +27,15 @@ pub const Backend = union(enum) {
     pub fn init(
         kind_val: BackendKind,
         mock: bool,
-        sdk_path: []const u8,
+        core_port: u16,
         ecagent_port: u16,
-        allocator: std.mem.Allocator,
     ) !Backend {
         return switch (kind_val) {
             .atrust => .{
                 .atrust = if (mock)
                     sdk_mod.Sdk.initMock()
                 else
-                    try sdk_mod.Sdk.initReal(sdk_path, allocator),
+                    try sdk_mod.Sdk.initReal(core_port),
             },
             .easyconnect => .{
                 .easyconnect = if (mock)
@@ -151,7 +150,7 @@ pub const Backend = union(enum) {
 
     pub fn logout(self: *Backend, allocator: std.mem.Allocator) i32 {
         return switch (self.*) {
-            .atrust => |*s| s.logout(),
+            .atrust => |*s| s.logout(allocator),
             .easyconnect => |*e| e.logout(allocator),
         };
     }
