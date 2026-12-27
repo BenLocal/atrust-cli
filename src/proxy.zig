@@ -337,6 +337,8 @@ fn rewriteHttpProxyHeader(
 }
 
 fn relayBidirectional(fd_a: c_int, fd_b: c_int) void {
+    c_api.setTcpKeepalive(fd_a, 60, 15, 4);
+    c_api.setTcpKeepalive(fd_b, 60, 15, 4);
     var a_open = true;
     var b_open = true;
     var buf: [16384]u8 = undefined;

@@ -86,6 +86,13 @@ pub const Backend = union(enum) {
         };
     }
 
+    pub fn keepalive(self: *Backend, allocator: std.mem.Allocator) !bool {
+        return switch (self.*) {
+            .atrust => true,
+            .easyconnect => |*e| try e.keepalive(allocator),
+        };
+    }
+
     pub fn loginByPwd(
         self: *Backend,
         allocator: std.mem.Allocator,

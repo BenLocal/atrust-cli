@@ -1126,6 +1126,23 @@ const EasyConnectReal = struct {
         };
     }
 
+    fn keepalive(self: *EasyConnectReal, allocator: std.mem.Allocator) !bool {
+        if (!self.connected or self.server_url == null or self.twf_id == null) {
+            return false;
+        }
+        var resp = try self.portalRequest(allocator, "GET", "/por/timequery.csp?apiversion=1", null);
+        defer resp.deinit(allocator);
+
+        const active = try isTimeQuerySessionActive(allocator, resp.body);
+        if (!active) {
+            self.connected = false;
+            self.user_status = 0;
+            self.tunnel_status = 0;
+            return false;
+        }
+        return true;
+    }
+
     fn logout(self: *EasyConnectReal, allocator: std.mem.Allocator) i32 {
         if (self.detected_ec_port) |port| {
             var res = self.ecAgentParseResult(allocator, port, "Logout", &.{}, 5_000) catch null;
@@ -1149,6 +1166,20 @@ const EasyConnectReal = struct {
         return 0;
     }
 };
+
+pub fn isTimeQuerySessionActive(allocator: std.mem.Allocator, body: []const u8) !bool {
+    if (try extractXmlTag(allocator, body, "ErrorCode")) |code_str| {
+        defer allocator.free(code_str);
+        const code = std.fmt.parseInt(i32, code_str, 10) catch 0;
+        if (code == 20014 or code == 20026) {
+            return false;
+        }
+    }
+    if (std.mem.indexOf(u8, body, "logout=done") != null) {
+        return false;
+    }
+    return true;
+}
 
 const HardIdInfo = struct {
     hid: []u8,
@@ -1538,6 +1569,13 @@ pub const EasyConnect = union(enum) {
         }
     }
 
+    pub fn keepalive(self: *EasyConnect, allocator: std.mem.Allocator) !bool {
+        return switch (self.*) {
+            .real => |*r| try r.keepalive(allocator),
+            .mock => |*m| m.connected,
+        };
+    }
+
     pub fn logout(self: *EasyConnect, allocator: std.mem.Allocator) i32 {
         switch (self.*) {
             .real => |*r| return r.logout(allocator),
@@ -1636,4 +1674,12 @@ test "mapEcErrorMessage falls back to Message and Note" {
     const m2 = try mapEcErrorMessage(alloc, 20099, xml_note);
     defer alloc.free(m2);
     try std.testing.expectEqualStrings("Check device", m2);
+}
+
+test "isTimeQuerySessionActive detects active vs expired sessions" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try isTimeQuerySessionActive(alloc, "<Auth><ErrorCode>1</ErrorCode></Auth>"));
+    try std.testing.expect(!(try isTimeQuerySessionActive(alloc, "<Auth><ErrorCode>20014</ErrorCode></Auth>")));
+    try std.testing.expect(!(try isTimeQuerySessionActive(alloc, "<Auth><ErrorCode>20026</ErrorCode></Auth>")));
+    try std.testing.expect(!(try isTimeQuerySessionActive(alloc, "<Auth><ErrorCode>1</ErrorCode><Data>logout=done</Data></Auth>")));
 }

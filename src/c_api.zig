@@ -91,6 +91,33 @@ pub fn setSocketTimeouts(fd: c_int, timeout_ms: i32) void {
     _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &tv, @sizeOf(c.timeval));
 }
 
+pub fn setTcpKeepalive(fd: c_int, idle_sec: c_int, interval_sec: c_int, count: c_int) void {
+    if (fd < 0) return;
+    var yes: c_int = 1;
+    if (@hasDecl(c.SO, "KEEPALIVE")) {
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.KEEPALIVE, &yes, @sizeOf(c_int));
+    }
+    if (@hasDecl(c, "IPPROTO") and @hasDecl(c.IPPROTO, "TCP") and @hasDecl(c, "TCP")) {
+        const tcp_proto: c_int = @intCast(c.IPPROTO.TCP);
+        if (idle_sec > 0) {
+            var v = idle_sec;
+            if (@hasDecl(c.TCP, "KEEPIDLE")) {
+                _ = c.setsockopt(fd, tcp_proto, c.TCP.KEEPIDLE, &v, @sizeOf(c_int));
+            } else if (@hasDecl(c.TCP, "KEEPALIVE")) {
+                _ = c.setsockopt(fd, tcp_proto, c.TCP.KEEPALIVE, &v, @sizeOf(c_int));
+            }
+        }
+        if (interval_sec > 0 and @hasDecl(c.TCP, "KEEPINTVL")) {
+            var v = interval_sec;
+            _ = c.setsockopt(fd, tcp_proto, c.TCP.KEEPINTVL, &v, @sizeOf(c_int));
+        }
+        if (count > 0 and @hasDecl(c.TCP, "KEEPCNT")) {
+            var v = count;
+            _ = c.setsockopt(fd, tcp_proto, c.TCP.KEEPCNT, &v, @sizeOf(c_int));
+        }
+    }
+}
+
 pub const NetError = error{
     ResolveFailed,
     SocketFailed,

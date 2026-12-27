@@ -214,6 +214,16 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         .novnc_url = envOrNull(env, "ATRUST_NOVNC_URL"),
         .auto_username = envOrNull(env, "ATRUST_USERNAME"),
         .auto_password = envOrNull(env, "ATRUST_PASSWORD"),
+        .keepalive_target = envOrNull(env, "ATRUST_KEEPALIVE_TARGET"),
+        .keepalive_interval_sec = blk: {
+            const parsed_iv = std.fmt.parseInt(u32, envOr(env, "ATRUST_KEEPALIVE_INTERVAL", "60"), 10) catch 60;
+            break :blk if (parsed_iv > 0 and parsed_iv < 10) 10 else if (parsed_iv == 0) 60 else parsed_iv;
+        },
+        .auto_reconnect = blk: {
+            const v = envOr(env, "ATRUST_AUTO_RECONNECT", "0");
+            break :blk std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
+        },
+        .notify_webhook = envOrNull(env, "ATRUST_NOTIFY_WEBHOOK"),
     };
 
     var i: usize = 0;
@@ -268,6 +278,18 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         } else if (std.mem.eql(u8, a, "--password") and i + 1 < args.len) {
             i += 1;
             cfg.auto_password = args[i];
+        } else if (std.mem.eql(u8, a, "--keepalive-target") and i + 1 < args.len) {
+            i += 1;
+            cfg.keepalive_target = if (args[i].len > 0) args[i] else null;
+        } else if (std.mem.eql(u8, a, "--keepalive-interval") and i + 1 < args.len) {
+            i += 1;
+            const iv = try std.fmt.parseInt(u32, args[i], 10);
+            cfg.keepalive_interval_sec = if (iv > 0 and iv < 10) 10 else if (iv == 0) 60 else iv;
+        } else if (std.mem.eql(u8, a, "--auto-reconnect")) {
+            cfg.auto_reconnect = true;
+        } else if (std.mem.eql(u8, a, "--notify-webhook") and i + 1 < args.len) {
+            i += 1;
+            cfg.notify_webhook = if (args[i].len > 0) args[i] else null;
         } else {
             c_api.printErr(alloc, "Unknown serve option: {s}\n", .{a});
             std.process.exit(2);
@@ -333,7 +355,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
 
     while (!stop_requested.load(.acquire)) {
         c_api.sleepMs(2000);
-        state.refreshStatus();
+        state.tick();
     }
     c_api.printOut(alloc, "shutting down atrust-cli daemon\n", .{});
 }
@@ -747,6 +769,10 @@ fn printHelp() void {
         \\  --mock-sdk                       Run in mock mode (safe for local testing)
         \\  --web-token <secret>             Protect /api/* with X-Auth-Token / Bearer
         \\  --novnc-url <url>                Optional noVNC URL shown on need_human
+        \\  --keepalive-target <host:port>   Periodic TCP probe target over tunnel
+        \\  --keepalive-interval <sec>       TCP probe interval in seconds (default 60, min 10)
+        \\  --auto-reconnect                 Auto-reconnect with backoff (halts on 2FA/lockout)
+        \\  --notify-webhook <url>           POST JSON alerts on disconnect/2FA/reconnect
         \\
     );
 }
