@@ -36,8 +36,16 @@ tar -xzf atrust-cli-<version>-linux-amd64.tar.gz
 
 ### 2. 预构建多架构 Docker 镜像（GHCR）
 
+Docker 镜像拆分为两个独立变体：
+- **`atrust`**：包含 aTrust 所需依赖以及可选的 Xvfb / noVNC 图形托盘支持。
+- **`easyconnect`**：轻量级纯无头镜像（无 X11 / GTK / noVNC 依赖），内置 `libssl3` 直连门户与本地 `ECAgent`。
+
 ```bash
-docker pull ghcr.io/benlocal/atrust-cli:latest
+# aTrust 镜像
+docker pull ghcr.io/benlocal/atrust-cli/atrust:latest
+
+# EasyConnect 轻量无头镜像
+docker pull ghcr.io/benlocal/atrust-cli/easyconnect:latest
 ```
 
 ---
@@ -110,15 +118,32 @@ Mock 触发规则（仅 `--mock-sdk` 下生效）：
 cp .env.example .env
 # 编辑 .env 填入 ATRUST_SERVER、ATRUST_USERNAME、ATRUST_PASSWORD 等配置
 
-# 将你从官方渠道获取的 Linux aTrust .deb 放入 docker/packages/（已被 .gitignore 忽略）
-cp /path/to/aTrustInstaller_*.deb docker/packages/
+# 按需将从官方渠道获取的 Linux .deb 放入对应子目录（均已被 .gitignore 忽略）：
+# - aTrust:
+cp /path/to/aTrustInstaller_*.deb docker/packages/atrust/
+# - EasyConnect:
+cp /path/to/EasyConnect_*.deb docker/packages/easyconnect/
 ```
 
 ### 2. 启动容器
 
+通过 Docker Compose profile 分别启动对应镜像：
+
 ```bash
 cd docker
-docker compose up -d --build
+
+# 启动 aTrust 容器
+docker compose --profile atrust up -d --build
+
+# 或启动 EasyConnect 容器
+docker compose --profile easyconnect up -d --build
+```
+
+也可以直接使用 `docker build --target` 单独构建某一镜像：
+
+```bash
+docker build -f docker/Dockerfile --target atrust -t atrust-cli-atrust .
+docker build -f docker/Dockerfile --target easyconnect -t atrust-cli-easyconnect .
 ```
 
 默认端口全部严格绑定在宿主机回环地址 `127.0.0.1`：
@@ -127,7 +152,7 @@ docker compose up -d --build
 - **HTTP 代理**：`127.0.0.1:8118`
 
 > 如需无 `.deb` 测试容器编排，可在 `.env` 中设置 `ATRUST_MOCK_SDK=1`。
-> 如组织开启了浏览器 SSO 或二维码扫码等 SDK 无法直接表达的挑战，可设置 `ATRUST_ENABLE_NOVNC=1` 与 `ATRUST_NOVNC_URL=http://127.0.0.1:6080/vnc.html`，并在 `docker/docker-compose.yml` 中取消 `6080` 端口注释，通过 Web 控制台内置面板远程完成扫码。
+> 仅 **`atrust`** 镜像支持可选 noVNC：如组织开启了浏览器 SSO 或二维码扫码等 SDK 无法直接表达的挑战，可设置 `ATRUST_ENABLE_NOVNC=1` 与 `ATRUST_NOVNC_URL=http://127.0.0.1:6080/vnc.html`，并在 `docker/docker-compose.yml` 的 `atrust` 服务中取消 `6080` 端口注释，通过 Web 控制台内置面板远程完成扫码。
 
 ---
 
@@ -169,3 +194,6 @@ ssh -o ProxyCommand="nc -X 5 -x 127.0.0.1:1080 %h %p" user@10.20.30.40
 - `--ecagent-port <port>`（或 `ECAGENT_PORT`）：`easyconnect` 后端的 `ECAgent` HTTPS 端口（默认 `54530`，自动探测 `54530 + n*11`）。
 - `--web-token <secret>`（或 `ATRUST_WEB_TOKEN`）：要求 `/api/*` 请求携带 `X-Auth-Token` 或 `Authorization: Bearer`（注意：暴露到非回环网卡前务必配置）。
 - `--allow-proxy-without-vpn`：仅调试使用，允许在未连接 VPN 时也放行代理转发。
+- `--keepalive-target <host:port>` / `--keepalive-interval <sec>`（或 `ATRUST_KEEPALIVE_TARGET` / `ATRUST_KEEPALIVE_INTERVAL`，默认 `60` 秒，最小 `10` 秒）：已连接状态下定期向指定内网地址发起轻量 TCP 探测，防止隧道因空闲被网关踢线；EasyConnect 后端还会每 `45` 秒自动请求一次 `/por/timequery.csp` 维持门户会话。
+- `--auto-reconnect`（或 `ATRUST_AUTO_RECONNECT=1`）：意外断线后按退避间隔（10s/30s/60s/120s，最多 5 次）自动重连；遇到短信/TOTP/图形验证码/人工认证或密码错误/锁号时立即停止重试，防止锁号。
+- `--notify-webhook <url>`（或 `ATRUST_NOTIFY_WEBHOOK`）：在断线、需要二次认证或重连失败/恢复时向指定 HTTP/HTTPS Webhook 发送 JSON 告警。

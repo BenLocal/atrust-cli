@@ -1,15 +1,17 @@
 services:
-  atrust-cli:
+  atrust:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      target: atrust
     container_name: atrust-cli
+    profiles: ["atrust"]
     restart: unless-stopped
     env_file:
       - path: ../.env
         required: false
     environment:
-      ATRUST_BACKEND: "${ATRUST_BACKEND:-atrust}"
+      ATRUST_BACKEND: "atrust"
       ATRUST_WEB_LISTEN: "0.0.0.0"
       ATRUST_WEB_PORT: "8080"
       ATRUST_SOCKS_LISTEN: "0.0.0.0"
@@ -17,7 +19,6 @@ services:
       ATRUST_HTTP_PROXY_LISTEN: "0.0.0.0"
       ATRUST_HTTP_PROXY_PORT: "8118"
       ATRUST_SDK_PATH: "/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so"
-      ECAGENT_PORT: "${ECAGENT_PORT:-54530}"
     ports:
       - "127.0.0.1:${ATRUST_WEB_PORT:-8080}:8080"
       - "127.0.0.1:${ATRUST_SOCKS_PORT:-1080}:1080"
@@ -29,8 +30,41 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - ./packages:/opt/packages:ro
+      - ./packages/atrust:/opt/packages:ro
       - atrust-config:/root/.config/sangfor
+
+  easyconnect:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: easyconnect
+    container_name: easyconnect-cli
+    profiles: ["easyconnect"]
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      ATRUST_BACKEND: "easyconnect"
+      ATRUST_WEB_LISTEN: "0.0.0.0"
+      ATRUST_WEB_PORT: "8080"
+      ATRUST_SOCKS_LISTEN: "0.0.0.0"
+      ATRUST_SOCKS_PORT: "1080"
+      ATRUST_HTTP_PROXY_LISTEN: "0.0.0.0"
+      ATRUST_HTTP_PROXY_PORT: "8118"
+      ECAGENT_PORT: "${ECAGENT_PORT:-54530}"
+    ports:
+      - "127.0.0.1:${ATRUST_WEB_PORT:-8080}:8080"
+      - "127.0.0.1:${ATRUST_SOCKS_PORT:-1080}:1080"
+      - "127.0.0.1:${ATRUST_HTTP_PROXY_PORT:-8118}:8118"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./packages/easyconnect:/opt/packages:ro
+      - easyconnect-config:/root/.config/sangfor
 
 volumes:
   atrust-config:
+  easyconnect-config:

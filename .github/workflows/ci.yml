@@ -41,10 +41,10 @@ jobs:
       - name: Cross-compile ReleaseSafe (aarch64-linux-gnu)
         run: zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-gnu --prefix zig-out-arm64
 
-      - name: Lint entrypoint shell script
+      - name: Lint entrypoint shell scripts
         run: |
-          bash -n docker/entrypoint.sh
-          shellcheck -S error docker/entrypoint.sh
+          bash -n docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh
+          shellcheck -S error docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh
 
       - name: End-to-end mock smoke tests (atrust & easyconnect)
         run: |
@@ -111,8 +111,12 @@ jobs:
           path: zig-out/bin/atrust-cli
 
   docker-build:
-    name: Docker Build & Mock Smoke
+    name: Docker Build & Mock Smoke (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [atrust, easyconnect]
 
     steps:
       - name: Checkout repository
@@ -126,22 +130,23 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
+          target: ${{ matrix.variant }}
           push: false
           load: true
-          tags: atrust-cli:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: atrust-cli-${{ matrix.variant }}:ci
+          cache-from: type=gha,scope=ci-docker-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.variant }}
 
       - name: Run container mock smoke test
         run: |
           set -euo pipefail
-          trap 'docker rm -f ci-atrust-mock >/dev/null 2>&1 || true' EXIT
+          NAME="ci-atrust-mock-${{ matrix.variant }}"
+          trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
 
-          docker run -d --name ci-atrust-mock \
+          docker run -d --name "$NAME" \
             -e ATRUST_MOCK_SDK=1 \
-            -e ATRUST_BACKEND=easyconnect \
             -p 127.0.0.1:18280:8080 \
-            atrust-cli:ci
+            "atrust-cli-${{ matrix.variant }}:ci"
 
           for _i in $(seq 30); do
             if curl -fsS http://127.0.0.1:18280/healthz >/dev/null 2>&1; then
@@ -150,4 +155,4 @@ jobs:
             sleep 0.5
           done
 
-          curl -fsS http://127.0.0.1:18280/api/status | grep -q '"backend":"easyconnect"'
+          curl -fsS http://127.0.0.1:18280/api/status | grep -q '"backend":"${{ matrix.variant }}"'

@@ -1,8 +1,8 @@
 FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS builder
 
 ARG ZIG_VERSION=0.17.1
-ARG BUILDARCH=amd64
-ARG TARGETARCH=amd64
+ARG BUILDARCH
+ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -11,10 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-RUN case "${BUILDARCH}" in \
+RUN ARCH="${BUILDARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
       amd64) ZIG_ARCH=x86_64 ;; \
       arm64) ZIG_ARCH=aarch64 ;; \
-      *) echo "Unsupported build arch: ${BUILDARCH}" && exit 1 ;; \
+      *) echo "Unsupported build arch: ${ARCH}" && exit 1 ;; \
     esac \
     && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz \
     && mkdir -p /opt/zig \
@@ -27,18 +28,64 @@ WORKDIR /build
 COPY build.zig build.zig.zon ./
 COPY src ./src
 
-RUN case "${TARGETARCH}" in \
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
       amd64) ZIG_TARGET=x86_64-linux-gnu.2.35 ;; \
       arm64) ZIG_TARGET=aarch64-linux-gnu.2.35 ;; \
-      *) echo "Unsupported target arch: ${TARGETARCH}" && exit 1 ;; \
+      *) echo "Unsupported target arch: ${ARCH}" && exit 1 ;; \
     esac \
     && zig build -Doptimize=ReleaseSafe -Dtarget="${ZIG_TARGET}"
 
 
-FROM ubuntu:22.04
+FROM ubuntu:22.04 AS easyconnect
 
 LABEL org.opencontainers.image.source="https://github.com/BenLocal/atrust-cli" \
-      org.opencontainers.image.description="Headless Sangfor aTrust and EasyConnect CLI, Web UI, and SOCKS5/HTTP proxy" \
+      org.opencontainers.image.description="Headless Sangfor EasyConnect CLI, Web UI, and SOCKS5/HTTP proxy" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    iproute2 \
+    iptables \
+    kmod \
+    libssl3 \
+    procps \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/zig-out/bin/atrust-cli /usr/local/bin/atrust-cli
+COPY docker/entrypoint-easyconnect.sh /usr/local/bin/atrust-entrypoint.sh
+COPY docker/packages/easyconnect /opt/packages
+
+RUN chmod +x /usr/local/bin/atrust-cli /usr/local/bin/atrust-entrypoint.sh
+
+# If the user placed the official EasyConnect .deb into docker/packages/easyconnect/ at build time, install it now.
+RUN sh -c 'set -e; for f in /opt/packages/*.deb; do [ -e "$f" ] || continue; dpkg -i "$f" || (apt-get update && apt-get install -f -y && rm -rf /var/lib/apt/lists/*); done'
+
+ENV ATRUST_BACKEND=easyconnect \
+    ECAGENT_PORT=54530 \
+    ATRUST_WEB_LISTEN=0.0.0.0 \
+    ATRUST_WEB_PORT=8080 \
+    ATRUST_SOCKS_LISTEN=0.0.0.0 \
+    ATRUST_SOCKS_PORT=1080 \
+    ATRUST_HTTP_PROXY_LISTEN=0.0.0.0 \
+    ATRUST_HTTP_PROXY_PORT=8118
+
+EXPOSE 8080 1080 8118
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${ATRUST_WEB_PORT:-8080}/healthz" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/atrust-entrypoint.sh"]
+CMD []
+
+
+FROM ubuntu:22.04 AS atrust
+
+LABEL org.opencontainers.image.source="https://github.com/BenLocal/atrust-cli" \
+      org.opencontainers.image.description="Headless Sangfor aTrust CLI, Web UI, and SOCKS5/HTTP proxy" \
       org.opencontainers.image.licenses="MIT"
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -79,15 +126,16 @@ RUN groupadd -g 1234 sangfor || true \
     && useradd -u 1234 -g 1234 -m -s /bin/bash sangfor || true
 
 COPY --from=builder /build/zig-out/bin/atrust-cli /usr/local/bin/atrust-cli
-COPY docker/entrypoint.sh /usr/local/bin/atrust-entrypoint.sh
-COPY docker/packages /opt/packages
+COPY docker/entrypoint-atrust.sh /usr/local/bin/atrust-entrypoint.sh
+COPY docker/packages/atrust /opt/packages
 
 RUN chmod +x /usr/local/bin/atrust-cli /usr/local/bin/atrust-entrypoint.sh
 
-# If the user placed the official aTrust .deb into docker/packages/ at build time, install it now.
+# If the user placed the official aTrust .deb into docker/packages/atrust/ at build time, install it now.
 RUN sh -c 'set -e; for f in /opt/packages/*.deb; do [ -e "$f" ] || continue; dpkg -i "$f" || (apt-get update && apt-get install -f -y && rm -rf /var/lib/apt/lists/*); done'
 
-ENV ATRUST_WEB_LISTEN=0.0.0.0 \
+ENV ATRUST_BACKEND=atrust \
+    ATRUST_WEB_LISTEN=0.0.0.0 \
     ATRUST_WEB_PORT=8080 \
     ATRUST_SOCKS_LISTEN=0.0.0.0 \
     ATRUST_SOCKS_PORT=1080 \
@@ -96,6 +144,9 @@ ENV ATRUST_WEB_LISTEN=0.0.0.0 \
     ATRUST_SDK_PATH=/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so
 
 EXPOSE 8080 1080 8118 6080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${ATRUST_WEB_PORT:-8080}/healthz" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/atrust-entrypoint.sh"]
 CMD []
