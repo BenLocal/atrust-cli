@@ -1,1 +1,146 @@
 # atrust-cli
+
+基于 **Zig (0.17.1)** 实现的深信服 aTrust / EasyConnect 无头 CLI、Web 认证控制台与 SOCKS5 / HTTP 代理工具。
+核心思路：**不打包专有闭源 `.deb` 或 `.so`**，支持通过 `--backend` 切换两种底层协议栈：
+- `atrust`（默认）：运行时 `dlopen` / `dlsym` 动态加载官方 `libaTrustSDK.so`。
+- `easyconnect`（路线 B）：直连门户 `/por/*.csp` 完成密码加密、图形验证码、短信与 TOTP 认证后，通过本地 `ECAgent` HTTPS API（`127.0.0.1:54530`）下发 `TWFID` 拉起 `svpnservice`/`CSClient` 隧道，**无需 `easyconn` 二进制或 VNC**。
+
+---
+
+## 功能特性
+
+- **双后端支持（`--backend atrust|easyconnect`）**：`atrust` 动态加载 `libaTrustSDK.so`；`easyconnect` 直连门户 `/por/*.csp` + 本地 `ECAgent`（`127.0.0.1:54530`），同样支持无头图形验证码、短信、TOTP 与 Radius 认证。
+- **Web 认证控制台（单页零外链）**：当登录遇到 **图形验证码 / 短信验证码 / TOTP 动态令牌 / Radius 认证 / 人工扫码或 SSO** 时，自动停在对应认证阶段，打开浏览器即可查看验证码图片、刷新/提交验证码或跳转可选 noVNC 画面。
+- **内置 SOCKS5 & HTTP/HTTPS CONNECT 代理**：默认开启 fail-closed 门禁——隧道未连通前拒绝转发（返回 SOCKS5 unreachable / HTTP `503`），认证通过后自动放行内网流量（支持 `socks5h://` 远程 DNS 解析）。
+- **完整 CLI 控制面**：支持 `serve`、`status`、`login`、`captcha`、`sms`、`totp`、`radius`、`logout`、`env`、`sdk-check` 等子命令。
+- **Safe Mock 模式（`--mock-sdk`）**：无需真实 VPN 环境即可在本地验证登录状态机、Web 验证码交互与双协议代理通路。
+
+---
+
+## 快速开始（本机源码构建）
+
+### 1. 编译与单元测试
+
+> 要求：Zig `0.17.1` 及 Linux glibc 环境。
+
+```bash
+zig build -Doptimize=ReleaseSafe
+zig build test
+```
+
+编译产物位于 `zig-out/bin/atrust-cli`。
+
+### 2. 检查本机官方 SDK 符号（只读）
+
+如果本机已安装官方 Linux aTrust 客户端，可只读检测 `libaTrustSDK.so` 是否可加载及核心 C 符号是否完整（**不会修改当前登录会话**）：
+
+```bash
+./zig-out/bin/atrust-cli sdk-check --backend atrust --sdk /usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so
+./zig-out/bin/atrust-cli sdk-check --backend easyconnect --ecagent-port 54530
+```
+
+### 3. 本地 `--mock-sdk` 端到端体验
+
+```bash
+# 终端 1：启动 mock 守护进程（Web:18080, SOCKS5:18081, HTTP:18082；可切换 --backend easyconnect）
+./zig-out/bin/atrust-cli serve --backend atrust --mock-sdk \
+  --web-port 18080 \
+  --socks-port 18081 \
+  --http-proxy-port 18082
+```
+
+在终端 2 中体验图形验证码 + 短信二次认证流程（mock 用户名包含 `captcha` 会依次触发图形验证码 `4829` 和短信验证码 `123456`）：
+
+```bash
+export ATRUST_API=http://127.0.0.1:18080
+
+./zig-out/bin/atrust-cli status
+./zig-out/bin/atrust-cli login --server https://vpn.example.com -u alice-captcha -p secret
+# 打开浏览器访问 http://127.0.0.1:18080/ 也可看到图形验证码并输入，或使用 CLI：
+./zig-out/bin/atrust-cli captcha 4829
+./zig-out/bin/atrust-cli sms --send
+./zig-out/bin/atrust-cli sms 123456
+./zig-out/bin/atrust-cli env
+
+# 通过代理访问验证
+curl --socks5-hostname 127.0.0.1:18081 http://127.0.0.1:18080/api/status
+curl -x http://127.0.0.1:18082 http://127.0.0.1:18080/api/status
+```
+
+Mock 触发规则（仅 `--mock-sdk` 下生效）：
+- 用户名包含 `captcha`：触发 `need_captcha`（正确码 `4829`），之后继续触发 `need_sms`（正确码 `123456`）
+- 用户名包含 `totp`：触发 `need_totp`（正确码 `654321`）
+- 用户名包含 `radius`：触发 `need_radius`（正确码 `rad-ok`）
+- 用户名包含 `sso` 或 `qr`：触发 `need_human`（需人工完成页面/扫码）
+
+---
+
+## Docker 部署（配合官方 `.deb`）
+
+本仓库**不包含**任何深信服安装包或闭源 `.so`。容器化运行真实隧道需要由用户自行放入官方 Linux `.deb` 安装包，并授予容器 `NET_ADMIN` 权限及 `/dev/net/tun` 设备。
+
+### 1. 准备环境与安装包
+
+```bash
+cp .env.example .env
+# 编辑 .env 填入 ATRUST_SERVER、ATRUST_USERNAME、ATRUST_PASSWORD 等配置
+
+# 将你从官方渠道获取的 Linux aTrust .deb 放入 docker/packages/（已被 .gitignore 忽略）
+cp /path/to/aTrustInstaller_*.deb docker/packages/
+```
+
+### 2. 启动容器
+
+```bash
+cd docker
+docker compose up -d --build
+```
+
+默认端口全部严格绑定在宿主机回环地址 `127.0.0.1`：
+- **Web 认证控制台**：`http://127.0.0.1:8080/`
+- **SOCKS5 代理**：`127.0.0.1:1080`
+- **HTTP 代理**：`127.0.0.1:8118`
+
+> 如需无 `.deb` 测试容器编排，可在 `.env` 中设置 `ATRUST_MOCK_SDK=1`。
+> 如组织开启了浏览器 SSO 或二维码扫码等 SDK 无法直接表达的挑战，可设置 `ATRUST_ENABLE_NOVNC=1` 与 `ATRUST_NOVNC_URL=http://127.0.0.1:6080/vnc.html`，并在 `docker/docker-compose.yml` 中取消 `6080` 端口注释，通过 Web 控制台内置面板远程完成扫码。
+
+---
+
+## 代理使用示例
+
+```bash
+# 导入环境变量
+eval "$(./zig-out/bin/atrust-cli env)"
+
+# curl（推荐使用 socks5h:// 让内网域名在 VPN 容器侧解析）
+curl --socks5-hostname 127.0.0.1:1080 https://internal.corp.local/
+
+# Git over HTTP proxy
+git -c http.proxy=http://127.0.0.1:8118 clone https://git.internal.local/repo.git
+
+# SSH over SOCKS5
+ssh -o ProxyCommand="nc -X 5 -x 127.0.0.1:1080 %h %p" user@10.20.30.40
+```
+
+---
+
+## CLI 子命令速查
+
+| 命令 | 说明 |
+| --- | --- |
+| `serve [options]` | 启动守护进程（Web UI + API + SOCKS5 + HTTP 代理） |
+| `status [--json]` | 查询当前认证阶段、隧道与代理状态 |
+| `login --server <url> -u <user> -p <pass> [--wait]` | 触发登录（可选 `--wait` 轮询等待直到连通） |
+| `captcha [--fetch \| <code>]` | 拉取图形验证码图片元信息或提交验证码 |
+| `sms [--send \| <code>]` | 发送短信验证码或提交收到的短信码 |
+| `totp <code>` | 提交 TOTP 动态口令 |
+| `radius <token>` | 提交 Radius 令牌 |
+| `logout` | 注销当前会话 |
+| `env` | 打印 `ALL_PROXY` / `HTTP_PROXY` / `HTTPS_PROXY` 导出命令 |
+| `sdk-check [--sdk <path>]` | 只读检查 `libaTrustSDK.so` 的 `dlopen` 与 C 导出符号 |
+
+常用 `serve` 参数：
+- `--backend <atrust|easyconnect>`（或 `ATRUST_BACKEND`）：选择 VPN 后端（默认 `atrust`）。
+- `--ecagent-port <port>`（或 `ECAGENT_PORT`）：`easyconnect` 后端的 `ECAgent` HTTPS 端口（默认 `54530`，自动探测 `54530 + n*11`）。
+- `--web-token <secret>`（或 `ATRUST_WEB_TOKEN`）：要求 `/api/*` 请求携带 `X-Auth-Token` 或 `Authorization: Bearer`（注意：暴露到非回环网卡前务必配置）。
+- `--allow-proxy-without-vpn`：仅调试使用，允许在未连接 VPN 时也放行代理转发。

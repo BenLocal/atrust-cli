@@ -1,0 +1,36 @@
+services:
+  atrust-cli:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: atrust-cli
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      ATRUST_BACKEND: "${ATRUST_BACKEND:-atrust}"
+      ATRUST_WEB_LISTEN: "0.0.0.0"
+      ATRUST_WEB_PORT: "8080"
+      ATRUST_SOCKS_LISTEN: "0.0.0.0"
+      ATRUST_SOCKS_PORT: "1080"
+      ATRUST_HTTP_PROXY_LISTEN: "0.0.0.0"
+      ATRUST_HTTP_PROXY_PORT: "8118"
+      ATRUST_SDK_PATH: "/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so"
+      ECAGENT_PORT: "${ECAGENT_PORT:-54530}"
+    ports:
+      - "127.0.0.1:${ATRUST_WEB_PORT:-8080}:8080"
+      - "127.0.0.1:${ATRUST_SOCKS_PORT:-1080}:1080"
+      - "127.0.0.1:${ATRUST_HTTP_PROXY_PORT:-8118}:8118"
+      # Enable if ATRUST_ENABLE_NOVNC=1:
+      # - "127.0.0.1:6080:6080"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./packages:/opt/packages:ro
+      - atrust-config:/root/.config/sangfor
+
+volumes:
+  atrust-config:
