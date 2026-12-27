@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig (from build.zig.zon)
+        uses: mlugg/setup-zig@v2
+
+      - name: Check Zig formatting
+        run: zig fmt --check src/ build.zig build.zig.zon
+
+      - name: Run unit tests
+        run: zig build test
+
+      - name: Build ReleaseSafe (x86_64-linux-gnu)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Cross-compile ReleaseSafe (aarch64-linux-gnu)
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-gnu --prefix zig-out-arm64
+
+      - name: Lint entrypoint shell script
+        run: |
+          bash -n docker/entrypoint.sh
+          shellcheck -S error docker/entrypoint.sh
+
+      - name: End-to-end mock smoke tests (atrust & easyconnect)
+        run: |
+          set -euo pipefail
+          export ATRUST_API="http://127.0.0.1:18180"
+
+          for backend in atrust easyconnect; do
+            echo "=== Testing backend: $backend ==="
+            ./zig-out/bin/atrust-cli serve \
+              --backend "$backend" \
+              --mock-sdk \
+              --web-port 18180 \
+              --socks-port 18181 \
+              --http-proxy-port 18182 >/tmp/atrust-ci-"$backend".log 2>&1 &
+            SRV_PID=$!
+
+            cleanup_srv() {
+              kill "$SRV_PID" 2>/dev/null || true
+              wait "$SRV_PID" 2>/dev/null || true
+            }
+            trap cleanup_srv EXIT
+
+            for _i in $(seq 30); do
+              if curl -fsS http://127.0.0.1:18180/healthz >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.2
+            done
+
+            status_json="$(./zig-out/bin/atrust-cli status --json)"
+            echo "$status_json" | grep -q "\"backend\":\"$backend\""
+            echo "$status_json" | grep -q '"proxy_ready":false'
+
+            code_before="$(env -u NO_PROXY -u no_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+              curl -s -o /dev/null -w '%{http_code}' -x http://127.0.0.1:18182 http://127.0.0.1:18180/api/status)"
+            [ "$code_before" = "503" ]
+
+            ./zig-out/bin/atrust-cli login --server https://vpn.example.com -u alice-captcha -p secret | grep -q 'stage=need_captcha'
+            ./zig-out/bin/atrust-cli captcha 4829 | grep -q 'stage=need_sms'
+            ./zig-out/bin/atrust-cli sms --send | grep -q 'stage=need_sms'
+            ./zig-out/bin/atrust-cli sms 123456 | grep -q 'connected=true'
+
+            code_socks="$(env -u NO_PROXY -u no_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+              curl -s -o /dev/null -w '%{http_code}' --socks5-hostname 127.0.0.1:18181 http://127.0.0.1:18180/api/status)"
+            [ "$code_socks" = "200" ]
+
+            code_http="$(env -u NO_PROXY -u no_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+              curl -s -o /dev/null -w '%{http_code}' -x http://127.0.0.1:18182 http://127.0.0.1:18180/api/status)"
+            [ "$code_http" = "200" ]
+
+            ./zig-out/bin/atrust-cli logout | grep -q 'stage=idle'
+            code_after="$(env -u NO_PROXY -u no_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+              curl -s -o /dev/null -w '%{http_code}' -x http://127.0.0.1:18182 http://127.0.0.1:18180/api/status)"
+            [ "$code_after" = "503" ]
+
+            cleanup_srv
+            trap - EXIT
+          done
+
+      - name: Upload x86_64 binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: atrust-cli-linux-x86_64
+          path: zig-out/bin/atrust-cli
+
+  docker-build:
+    name: Docker Build & Mock Smoke
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: false
+          load: true
+          tags: atrust-cli:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run container mock smoke test
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f ci-atrust-mock >/dev/null 2>&1 || true' EXIT
+
+          docker run -d --name ci-atrust-mock \
+            -e ATRUST_MOCK_SDK=1 \
+            -e ATRUST_BACKEND=easyconnect \
+            -p 127.0.0.1:18280:8080 \
+            atrust-cli:ci
+
+          for _i in $(seq 30); do
+            if curl -fsS http://127.0.0.1:18280/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          curl -fsS http://127.0.0.1:18280/api/status | grep -q '"backend":"easyconnect"'

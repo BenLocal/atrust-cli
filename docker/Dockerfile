@@ -1,6 +1,7 @@
-FROM ubuntu:22.04 AS builder
+FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS builder
 
 ARG ZIG_VERSION=0.17.1
+ARG BUILDARCH=amd64
 ARG TARGETARCH=amd64
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -10,10 +11,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-RUN case "${TARGETARCH}" in \
+RUN case "${BUILDARCH}" in \
       amd64) ZIG_ARCH=x86_64 ;; \
       arm64) ZIG_ARCH=aarch64 ;; \
-      *) echo "Unsupported arch: ${TARGETARCH}" && exit 1 ;; \
+      *) echo "Unsupported build arch: ${BUILDARCH}" && exit 1 ;; \
     esac \
     && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz \
     && mkdir -p /opt/zig \
@@ -26,10 +27,19 @@ WORKDIR /build
 COPY build.zig build.zig.zon ./
 COPY src ./src
 
-RUN zig build -Doptimize=ReleaseSafe
+RUN case "${TARGETARCH}" in \
+      amd64) ZIG_TARGET=x86_64-linux-gnu.2.35 ;; \
+      arm64) ZIG_TARGET=aarch64-linux-gnu.2.35 ;; \
+      *) echo "Unsupported target arch: ${TARGETARCH}" && exit 1 ;; \
+    esac \
+    && zig build -Doptimize=ReleaseSafe -Dtarget="${ZIG_TARGET}"
 
 
 FROM ubuntu:22.04
+
+LABEL org.opencontainers.image.source="https://github.com/BenLocal/atrust-cli" \
+      org.opencontainers.image.description="Headless Sangfor aTrust and EasyConnect CLI, Web UI, and SOCKS5/HTTP proxy" \
+      org.opencontainers.image.licenses="MIT"
 
 ENV DEBIAN_FRONTEND=noninteractive
 

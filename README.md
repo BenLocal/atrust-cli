@@ -17,6 +17,31 @@
 
 ---
 
+## 直接安装 Release 包或拉取 Docker 镜像
+
+每次推送 `v*` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）时，GitHub Actions 会自动构建并发布以下产物：
+
+### 1. Debian / Ubuntu 安装包（`.deb`）与免安装压缩包（`.tar.gz`）
+
+在 [Releases](https://github.com/BenLocal/atrust-cli/releases) 页面下载对应架构（`amd64` / `arm64`，兼容 glibc `>= 2.31`）：
+
+```bash
+# Debian / Ubuntu（含 systemd 服务模板 /lib/systemd/system/atrust-cli.service）
+sudo apt install ./atrust-cli_<version>_amd64.deb
+
+# 免安装压缩包
+tar -xzf atrust-cli-<version>-linux-amd64.tar.gz
+./atrust-cli-<version>-linux-amd64/atrust-cli --help
+```
+
+### 2. 预构建多架构 Docker 镜像（GHCR）
+
+```bash
+docker pull ghcr.io/benlocal/atrust-cli:latest
+```
+
+---
+
 ## 快速开始（本机源码构建）
 
 ### 1. 编译与单元测试
