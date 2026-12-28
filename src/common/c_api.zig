@@ -6,6 +6,8 @@ const SigHandler = ?*align(1) const fn (c_int) callconv(.c) void;
 extern "c" fn time(tloc: ?*i64) i64;
 extern "c" fn signal(signum: c_int, handler: SigHandler) SigHandler;
 extern "c" fn ferror(stream: *c.FILE) c_int;
+extern "c" fn fseek(stream: *c.FILE, offset: c_long, whence: c_int) c_int;
+extern "c" fn ftell(stream: *c.FILE) c_long;
 const has_darwin_arc4random = builtin.os.tag.isDarwin();
 const getrandom = if (has_darwin_arc4random) void else struct {
     extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
@@ -422,6 +424,47 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: 
         if (n > 0) {
             if (out.items.len + n > max_bytes) return error.FileTooBig;
             try out.appendSlice(allocator, buf[0..n]);
+        }
+        if (n < buf.len) {
+            if (ferror(fp) != 0) return error.ReadFailed;
+            break;
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn readFileTailAlloc(allocator: std.mem.Allocator, path: []const u8, max_tail_bytes: usize) ![]u8 {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+
+    const fp = c.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
+    defer _ = c.fclose(fp);
+
+    if (fseek(fp, 0, c.SEEK.END) == 0) {
+        const total_len = ftell(fp);
+        if (total_len >= 0) {
+            const ulen: usize = @intCast(total_len);
+            const offset: c_long = if (ulen > max_tail_bytes)
+                @intCast(ulen - max_tail_bytes)
+            else
+                0;
+            if (fseek(fp, offset, c.SEEK.SET) != 0) return error.ReadFailed;
+        } else {
+            if (fseek(fp, 0, c.SEEK.SET) != 0) return error.ReadFailed;
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = c.fread(&buf, 1, buf.len, fp);
+        if (n > 0) {
+            const remaining = max_tail_bytes -| out.items.len;
+            const take = @min(n, remaining);
+            try out.appendSlice(allocator, buf[0..take]);
+            if (out.items.len >= max_tail_bytes) break;
         }
         if (n < buf.len) {
             if (ferror(fp) != 0) return error.ReadFailed;
