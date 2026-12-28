@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [atrust, easyconnect]
+        variant: [atrust, easyconnect, qax]
 
     steps:
       - name: Checkout repository
@@ -157,6 +157,10 @@ jobs:
           # EasyConnect image (lightweight headless)
           docker pull "${IMAGE}/easyconnect:${VER}"
           docker pull "${IMAGE}/easyconnect:latest"
+
+          # QiAnXin (QAX) VPN image (lightweight headless)
+          docker pull "${IMAGE}/qax:${VER}"
+          docker pull "${IMAGE}/qax:latest"
           \`\`\`
           EOF
 

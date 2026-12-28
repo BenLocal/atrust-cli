@@ -65,6 +65,37 @@ services:
       - ./packages/easyconnect:/opt/packages:ro
       - easyconnect-config:/root/.config/sangfor
 
+  qax:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: qax
+    container_name: qax-cli
+    profiles: ["qax"]
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      ATRUST_BACKEND: "qax"
+      ATRUST_WEB_LISTEN: "0.0.0.0"
+      ATRUST_WEB_PORT: "8080"
+      ATRUST_SOCKS_LISTEN: "0.0.0.0"
+      ATRUST_SOCKS_PORT: "1080"
+      ATRUST_HTTP_PROXY_LISTEN: "0.0.0.0"
+      ATRUST_HTTP_PROXY_PORT: "8118"
+      QAX_CONTROL_PORT: "${QAX_CONTROL_PORT:-36000}"
+    ports:
+      - "127.0.0.1:${ATRUST_WEB_PORT:-8080}:8080"
+      - "127.0.0.1:${ATRUST_SOCKS_PORT:-1080}:1080"
+      - "127.0.0.1:${ATRUST_HTTP_PROXY_PORT:-8118}:8118"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./packages/qax:/opt/packages:ro
+
 volumes:
   atrust-config:
   easyconnect-config:

@@ -3,7 +3,7 @@
 ## Project Structure & Module Organization
 
 - `src/main.zig` is the CLI entry point and `src/backend.zig` routes shared backend behavior.
-- `src/atrust/` and `src/easyconnect/` contain backend-specific clients. Shared state, proxying, TLS, HTTP, CLI, and data types live in `src/common/`.
+- `src/atrust/`, `src/easyconnect/`, and `src/qax/` contain backend-specific clients. Shared state, proxying, TLS, HTTP, CLI, and data types live in `src/common/`.
 - `docker/` contains the multi-stage Dockerfile, Compose configuration, backend entrypoints, and ignored directories for user-supplied vendor packages.
 - `scripts/package-release.sh` builds release archives and Debian packages. `.github/workflows/` defines CI and releases.
 - Keep tests beside the Zig code they exercise.

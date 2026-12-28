@@ -43,15 +43,15 @@ jobs:
 
       - name: Lint entrypoint shell scripts
         run: |
-          bash -n docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh
-          shellcheck -S error docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh
+          bash -n docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/reclaim-sts.sh
+          shellcheck -S error docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/reclaim-sts.sh
 
-      - name: End-to-end mock smoke tests (atrust & easyconnect)
+      - name: End-to-end mock smoke tests (atrust, easyconnect & qax)
         run: |
           set -euo pipefail
           export ATRUST_API="http://127.0.0.1:18180"
 
-          for backend in atrust easyconnect; do
+          for backend in atrust easyconnect qax; do
             echo "=== Testing backend: $backend ==="
             ./zig-out/bin/atrust-cli serve \
               --backend "$backend" \
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [atrust, easyconnect]
+        variant: [atrust, easyconnect, qax]
 
     steps:
       - name: Checkout repository

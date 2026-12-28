@@ -150,3 +150,59 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/atrust-entrypoint.sh"]
 CMD []
+
+
+FROM ubuntu:22.04 AS qax
+
+LABEL org.opencontainers.image.source="https://github.com/BenLocal/atrust-cli" \
+      org.opencontainers.image.description="Headless QiAnXin (Legendsec) VPN CLI, Web UI, and SOCKS5/HTTP proxy" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# sts invokes ifconfig and /sbin/route, so net-tools is required.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    iproute2 \
+    net-tools \
+    procps \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/zig-out/bin/atrust-cli /usr/local/bin/atrust-cli
+COPY docker/entrypoint-qax.sh /usr/local/bin/atrust-entrypoint.sh
+COPY docker/reclaim-sts.sh /usr/local/bin/reclaim-sts
+COPY docker/packages/qax /opt/packages
+
+RUN chmod +x /usr/local/bin/atrust-cli /usr/local/bin/atrust-entrypoint.sh /usr/local/bin/reclaim-sts
+
+# If the user placed the official QiAnXin VPN .deb into docker/packages/qax/ at build time, extract its 5 minimal runtime files now.
+RUN sh -c 'set -e; \
+    for deb in /opt/packages/*.deb; do \
+        [ -e "$deb" ] || continue; \
+        d="$(mktemp -d)"; \
+        dpkg-deb -x "$deb" "$d"; \
+        for f in usr/sbin/vpncore usr/sbin/sts usr/lib/libgm3000.1.0.so usr/lib/libes_3000gm.so.1.0.0 etc/vpn_client/Info.plist; do \
+            if [ -e "$d/$f" ]; then install -D -m 0755 "$d/$f" "/$f"; fi; \
+        done; \
+        [ -e /etc/vpn_client/Info.plist ] && chmod 0644 /etc/vpn_client/Info.plist || true; \
+        rm -rf "$d"; \
+        ldconfig; \
+    done'
+
+ENV ATRUST_BACKEND=qax \
+    QAX_CONTROL_PORT=36000 \
+    ATRUST_WEB_LISTEN=0.0.0.0 \
+    ATRUST_WEB_PORT=8080 \
+    ATRUST_SOCKS_LISTEN=0.0.0.0 \
+    ATRUST_SOCKS_PORT=1080 \
+    ATRUST_HTTP_PROXY_LISTEN=0.0.0.0 \
+    ATRUST_HTTP_PROXY_PORT=8118
+
+EXPOSE 8080 1080 8118
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${ATRUST_WEB_PORT:-8080}/healthz" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/atrust-entrypoint.sh"]
+CMD []
