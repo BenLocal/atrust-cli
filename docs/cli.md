@@ -1,0 +1,31 @@
+# CLI、认证与代理
+
+## 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `serve` | 启动 Web、API、SOCKS5 和 HTTP 代理 |
+| `status [--json]` | 查询认证和代理状态 |
+| `login` / `logout` | 登录或注销 |
+| `captcha` / `sms` / `totp` / `radius` | 处理二次认证 |
+| `env` | 输出代理环境变量 |
+| `sdk-check` | 只读检查本机核心服务 |
+
+完整帮助：
+
+```bash
+./zig-out/bin/atrust-cli --help
+./zig-out/bin/atrust-cli serve --help
+```
+
+常用环境变量包括 `ATRUST_BACKEND`、`ATRUST_SERVER`、`ATRUST_USERNAME`、`ATRUST_PASSWORD`、`ATRUST_WEB_TOKEN`、`ATRUST_CORE_PORT` 和 `ECAGENT_PORT`。敏感值放在未提交的 `.env` 中。
+
+## 代理示例
+
+```bash
+curl --socks5-hostname 127.0.0.1:1080 https://internal.example/
+git -c http.proxy=http://127.0.0.1:8118 clone https://git.internal/repo.git
+ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:1080 %h %p' user@10.20.30.40
+```
+
+代理默认在 VPN 连接前拒绝转发。只有调试时才使用 `--allow-proxy-without-vpn`。
