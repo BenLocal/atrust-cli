@@ -16,7 +16,12 @@ cleanup() {
             kill "$pid" 2>/dev/null || true
         fi
     done
+    pkill -x vpncore 2>/dev/null || true
     pkill -f "$VPNCORE" 2>/dev/null || true
+}
+
+vpncore_alive() {
+    { [ -n "${VPNCORE_PID:-}" ] && kill -0 "$VPNCORE_PID" 2>/dev/null; } || pgrep -x vpncore >/dev/null 2>&1
 }
 trap cleanup EXIT INT TERM
 
@@ -82,7 +87,7 @@ for _i in $(seq 60); do
             break
         fi
     fi
-    if ! kill -0 "$VPNCORE_PID" 2>/dev/null; then
+    if [ "$_i" -gt 2 ] && ! vpncore_alive; then
         echo "[entrypoint] ERROR: vpncore exited unexpectedly" >&2
         tail -n 30 "$VPNCORE_LOG" >&2 || true
         exit 1
@@ -100,8 +105,8 @@ PIDS+=("$MAIN_PID")
 
 tick_counter=0
 while kill -0 "$MAIN_PID" 2>/dev/null; do
-    if ! kill -0 "$VPNCORE_PID" 2>/dev/null; then
-        echo "[entrypoint] ERROR: vpncore (pid $VPNCORE_PID) exited unexpectedly; stopping daemon for container restart" >&2
+    if ! vpncore_alive; then
+        echo "[entrypoint] ERROR: vpncore exited unexpectedly; stopping daemon for container restart" >&2
         kill "$MAIN_PID" 2>/dev/null || true
         wait "$MAIN_PID" 2>/dev/null || true
         exit 1
