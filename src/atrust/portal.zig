@@ -149,6 +149,18 @@ pub fn normalizeServerUrl(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return try std.fmt.allocPrint(allocator, "https://{s}", .{s});
 }
 
+pub fn appendClientQueryParams(allocator: std.mem.Allocator, path_and_query: []const u8) ![]u8 {
+    if (std.mem.indexOf(u8, path_and_query, "clientType=") != null) {
+        return try allocator.dupe(u8, path_and_query);
+    }
+    const sep: u8 = if (std.mem.indexOfScalar(u8, path_and_query, '?') != null) '&' else '?';
+    return try std.fmt.allocPrint(
+        allocator,
+        "{s}{c}clientType=SDPClient&platform=Linux&lang=zh-CN",
+        .{ path_and_query, sep },
+    );
+}
+
 pub fn formatUsernameWithDomain(
     allocator: std.mem.Allocator,
     username: []const u8,
@@ -449,7 +461,9 @@ pub const AtrustPortal = struct {
     ) !tls_http.HttpResponse {
         const base = self.server_url orelse return error.InvalidUrl;
         const tls = try self.ensureTls();
-        const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, path_and_query });
+        const full_path = try appendClientQueryParams(allocator, path_and_query);
+        defer allocator.free(full_path);
+        const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, full_path });
         defer allocator.free(url);
 
         const cookie_hdr = try self.buildCookieHeader(allocator);
@@ -1039,7 +1053,11 @@ pub const AtrustPortal = struct {
                 return .{
                     .rc = if (hop_resp.status >= 400) @intCast(hop_resp.status) else -1,
                     .next_auth = .unsupported,
-                    .error_message = try allocator.dupe(u8, "invalid JSON during portal authCheck/accessCheck"),
+                    .error_message = try std.fmt.allocPrint(
+                        allocator,
+                        "invalid JSON during portal {s} (HTTP {d})",
+                        .{ ns, hop_resp.status },
+                    ),
                 };
             };
             defer hop_parsed.deinit();
@@ -1427,4 +1445,29 @@ test "parseCoreStatusResponse maps logout, preparing, and online states" {
     try std.testing.expectEqual(@as(i32, 2), v3.user_status);
     try std.testing.expectEqual(@as(i32, 2), v3.tunnel_status);
     try std.testing.expect(v3.connected);
+}
+
+test "appendClientQueryParams appends SDPClient query params once" {
+    const alloc = std.testing.allocator;
+
+    const p1 = try appendClientQueryParams(alloc, "/passport/v1/auth/authCheck");
+    defer alloc.free(p1);
+    try std.testing.expectEqualStrings(
+        "/passport/v1/auth/authCheck?clientType=SDPClient&platform=Linux&lang=zh-CN",
+        p1,
+    );
+
+    const p2 = try appendClientQueryParams(alloc, "/passport/v1/public/authConfig?needTicket=1&mod=1");
+    defer alloc.free(p2);
+    try std.testing.expectEqualStrings(
+        "/passport/v1/public/authConfig?needTicket=1&mod=1&clientType=SDPClient&platform=Linux&lang=zh-CN",
+        p2,
+    );
+
+    const p3 = try appendClientQueryParams(alloc, "/passport/v1/auth/authCheck?clientType=SDPClient&platform=Linux&lang=zh-CN");
+    defer alloc.free(p3);
+    try std.testing.expectEqualStrings(
+        "/passport/v1/auth/authCheck?clientType=SDPClient&platform=Linux&lang=zh-CN",
+        p3,
+    );
 }
