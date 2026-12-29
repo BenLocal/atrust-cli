@@ -240,7 +240,7 @@
       </label>
       <div class="row">
         <button onclick="doLogin()">登录 / 重连</button>
-        <button class="secondary" onclick="refreshStatus()">刷新状态</button>
+        <button class="secondary" onclick="refreshStatus(true)">刷新状态</button>
         <button class="danger" onclick="doLogout()">注销断开</button>
       </div>
     </div>
@@ -334,12 +334,14 @@
 <script>
 let initialPrefilled = false;
 let currentBackend = 'atrust';
-let lastCaptchaB64 = '';
+let lastCaptchaKey = '';
 let captchaClickMode = false;
 let clickPoints = [];
 let captchaBusy = false;
 let captchaLoadedAt = 0;
 let autoRefreshedStaleCaptcha = false;
+let statusInFlight = false;
+let statusPollTimer = null;
 
 function getToken() { return localStorage.getItem('atrust_web_token') || ''; }
 function saveToken() {
@@ -398,14 +400,12 @@ function renderCaptchaMarkers() {
   markers.innerHTML = '';
   const nw = img.naturalWidth || 272;
   const nh = img.naturalHeight || 192;
-  const rw = img.clientWidth || nw;
-  const rh = img.clientHeight || nh;
   clickPoints.forEach((pt, idx) => {
     const dot = document.createElement('span');
     dot.className = 'captcha-dot';
     dot.textContent = String(idx + 1);
-    dot.style.left = `${(pt[0] / nw) * rw}px`;
-    dot.style.top = `${(pt[1] / nh) * rh}px`;
+    dot.style.left = `${(pt[0] / nw) * 100}%`;
+    dot.style.top = `${(pt[1] / nh) * 100}%`;
     markers.appendChild(dot);
   });
   if (!captchaBusy) updateClickHint();
@@ -461,19 +461,30 @@ function initCaptchaHandlers() {
     if (clickPoints.length === 3) {
       captchaBusy = true;
       updateClickHint('正在提交验证...');
+      const prevKey = lastCaptchaKey;
       try {
         const payload = JSON.stringify({
           coordinates: clickPoints,
           width: img.naturalWidth,
           height: img.naturalHeight,
         });
-        render(await api('/api/captcha/verify', 'POST', { code: payload }));
+        const res = await api('/api/captcha/verify', 'POST', { code: payload });
+        captchaBusy = false;
+        render(res);
+        if (res.stage === 'need_captcha') {
+          clickPoints = [];
+          if (lastCaptchaKey === prevKey) {
+            updateClickHint('验证失败，正在刷新验证码...');
+            await fetchCaptcha();
+          } else {
+            renderCaptchaMarkers();
+          }
+        }
       } catch (e) {
         console.error(e);
+        captchaBusy = false;
         clickPoints = [];
         renderCaptchaMarkers();
-      } finally {
-        captchaBusy = false;
       }
     }
   });
@@ -530,7 +541,7 @@ function render(s) {
   const img = document.getElementById('captchaImg');
   const raw = document.getElementById('captchaRaw');
   if (s.stage !== 'need_captcha') {
-    lastCaptchaB64 = '';
+    lastCaptchaKey = '';
     clickPoints = [];
     captchaBusy = false;
     captchaClickMode = false;
@@ -541,8 +552,10 @@ function render(s) {
     renderCaptchaMarkers();
   } else {
     const b64 = s.captcha_b64 || '';
-    if (b64 !== lastCaptchaB64) {
-      lastCaptchaB64 = b64;
+    const capKey = b64 ? `${s.captcha_id || ''}:${b64}` : '';
+    if (capKey !== lastCaptchaKey) {
+      lastCaptchaKey = capKey;
+      captchaLoadedAt = Date.now();
       clickPoints = [];
       captchaBusy = false;
       renderCaptchaMarkers();
@@ -579,8 +592,24 @@ function render(s) {
   document.getElementById('logsBox').textContent = (s.logs || []).join('\n') || '暂无日志';
 }
 
-async function refreshStatus() {
-  try { render(await api('/api/status')); } catch (e) { console.error(e); }
+async function refreshStatus(force = false) {
+  if (statusInFlight) return;
+  statusInFlight = true;
+  try {
+    render(await api(force ? '/api/status?refresh=1' : '/api/status'));
+  } catch (e) {
+    console.error(e);
+  } finally {
+    statusInFlight = false;
+  }
+}
+
+function scheduleStatusPoll() {
+  if (statusPollTimer !== null) clearTimeout(statusPollTimer);
+  statusPollTimer = setTimeout(async () => {
+    await refreshStatus(false);
+    scheduleStatusPoll();
+  }, 2000);
 }
 async function doLogin() {
   render(await api('/api/login', 'POST', {
@@ -625,8 +654,7 @@ function toggleNovnc() {
 }
 
 initCaptchaHandlers();
-refreshStatus();
-setInterval(refreshStatus, 2000);
+refreshStatus(false).finally(scheduleStatusPoll);
 </script>
 </body>
 </html>
