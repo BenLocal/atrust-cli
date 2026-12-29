@@ -52,7 +52,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iptables \
     kmod \
     libssl3 \
+    net-tools \
     procps \
+    psmisc \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/zig-out/bin/atrust-cli /usr/local/bin/atrust-cli

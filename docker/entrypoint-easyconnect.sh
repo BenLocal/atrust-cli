@@ -12,6 +12,15 @@ cleanup() {
             kill "$pid" 2>/dev/null || true
         fi
     done
+    pkill -x svpnservice 2>/dev/null || true
+    pkill -x CSClient 2>/dev/null || true
+    pkill -x ECAgent 2>/dev/null || true
+}
+
+proc_alive() {
+    local name="$1"
+    local pid="${2:-}"
+    { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || pgrep -x "$name" >/dev/null 2>&1
 }
 trap cleanup EXIT INT TERM
 
@@ -31,15 +40,59 @@ install_deb_if_needed() {
     fi
 }
 
+stage_host_runtime_if_needed() {
+    local host_root="${EASYCONNECT_HOST_ROOT:-/opt/easyconnect-host}"
+    if [ -x "$EC_BIN/ECAgent" ] && [ -x "$EC_BIN/CSClient" ] && [ -x "$EC_BIN/svpnservice" ]; then
+        return 0
+    fi
+    if [ ! -x "$host_root/resources/bin/ECAgent" ]; then
+        return 0
+    fi
+
+    echo "[entrypoint] Staging EasyConnect runtime from $host_root into $EC_ROOT..."
+    mkdir -p "$EC_BIN" "$EC_CONF" "$EC_ROOT/resources/logs" "$EC_ROOT/resources/user_cert"
+
+    local f
+    for f in ECAgent CSClient svpnservice ca.crt cert.crt; do
+        if [ -e "$host_root/resources/bin/$f" ]; then
+            cp -a "$host_root/resources/bin/$f" "$EC_BIN/$f"
+        fi
+    done
+
+    for d in shell lang; do
+        if [ -d "$host_root/resources/$d" ] && [ ! -e "$EC_ROOT/resources/$d" ]; then
+            cp -a "$host_root/resources/$d" "$EC_ROOT/resources/$d"
+        fi
+    done
+
+    if [ -d "$host_root/resources/user_cert" ]; then
+        cp -a "$host_root/resources/user_cert/." "$EC_ROOT/resources/user_cert/" 2>/dev/null || true
+    fi
+
+    if [ -d "$host_root/resources/lib64" ] && [ ! -e "$EC_ROOT/resources/lib64" ]; then
+        ln -s "$host_root/resources/lib64" "$EC_ROOT/resources/lib64"
+    fi
+
+    for f in "$host_root/resources/conf/"*.xml "$host_root/resources/conf/"*.ini "$host_root/resources/conf/easy_connect.json"; do
+        [ -e "$f" ] || continue
+        cp -a "$f" "$EC_CONF/"
+    done
+
+    if [ -e "$host_root/version" ] && [ ! -e "$EC_ROOT/version" ]; then
+        cp -a "$host_root/version" "$EC_ROOT/version"
+    fi
+}
+
 EC_ROOT="/usr/share/sangfor/EasyConnect"
 EC_BIN="$EC_ROOT/resources/bin"
 EC_CONF="$EC_ROOT/resources/conf"
 ECAGENT_PORT="${ECAGENT_PORT:-54530}"
 
 install_deb_if_needed "$EC_BIN/ECAgent"
+stage_host_runtime_if_needed
 if [ ! -x "$EC_BIN/ECAgent" ] || [ ! -x "$EC_BIN/CSClient" ] || [ ! -x "$EC_BIN/svpnservice" ]; then
     echo "[entrypoint] ERROR: EasyConnect binaries (ECAgent/CSClient/svpnservice) not found under $EC_BIN" >&2
-    echo "[entrypoint] Place your official EasyConnect .deb into docker/packages/easyconnect/ or set ATRUST_MOCK_SDK=1." >&2
+    echo "[entrypoint] Place your official EasyConnect .deb into docker/packages/easyconnect/, mount host EasyConnect at /opt/easyconnect-host:ro, or set ATRUST_MOCK_SDK=1." >&2
     exit 1
 fi
 
@@ -77,6 +130,11 @@ for _i in $(seq 40); do
     if (echo >/dev/tcp/127.0.0.1/"$ECAGENT_PORT") >/dev/null 2>&1; then
         break
     fi
+    if ! proc_alive ECAgent "$ECAGENT_PID"; then
+        echo "[entrypoint] ERROR: ECAgent exited during startup" >&2
+        tail -n 30 /var/log/ecagent.log >&2 || true
+        exit 1
+    fi
     sleep 0.25
 done
 
@@ -92,7 +150,7 @@ while kill -0 "$MAIN_PID" 2>/dev/null; do
     for pair in "ECAgent:$ECAGENT_PID" "svpnservice:$SVPN_PID" "CSClient:$CSCLIENT_PID"; do
         name="${pair%%:*}"
         pid="${pair#*:}"
-        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+        if ! proc_alive "$name" "$pid"; then
             echo "[entrypoint] ERROR: $name (pid $pid) exited unexpectedly; stopping daemon for container restart" >&2
             kill "$MAIN_PID" 2>/dev/null || true
             wait "$MAIN_PID" 2>/dev/null || true
