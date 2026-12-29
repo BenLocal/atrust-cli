@@ -3,11 +3,15 @@ const c_api = @import("c_api.zig");
 const state_mod = @import("state.zig");
 
 const WEB_UI_HTML = @embedFile("web_ui.html");
+pub const MAX_WEB_CLIENTS: usize = 64;
 
 pub const WebServer = struct {
     allocator: std.mem.Allocator,
     state: *state_mod.AppState,
     listen_fd: c_int,
+    accept_thread: ?std.Thread = null,
+    stopping: std.atomic.Value(bool),
+    active_clients: std.atomic.Value(usize),
 
     pub fn start(
         allocator: std.mem.Allocator,
@@ -19,27 +23,61 @@ pub const WebServer = struct {
         errdefer c_api.closeFd(fd);
 
         const srv = try allocator.create(WebServer);
+        errdefer allocator.destroy(srv);
         srv.* = .{
             .allocator = allocator,
             .state = state,
             .listen_fd = fd,
+            .stopping = std.atomic.Value(bool).init(false),
+            .active_clients = std.atomic.Value(usize).init(0),
         };
 
-        const t = try std.Thread.spawn(.{}, acceptLoop, .{srv});
-        t.detach();
+        srv.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{srv});
         return srv;
     }
 
-    pub fn stop(self: *WebServer) void {
+    pub fn stop(self: *WebServer, grace_ms: u32) bool {
+        self.stopping.store(true, .release);
+        c_api.shutdownFd(self.listen_fd);
+        if (self.accept_thread) |t| {
+            t.join();
+            self.accept_thread = null;
+        }
         c_api.closeFd(self.listen_fd);
         self.listen_fd = -1;
+
+        var elapsed: u32 = 0;
+        while (elapsed < grace_ms) {
+            if (self.active_clients.load(.acquire) == 0) return true;
+            c_api.sleepMs(20);
+            elapsed += 20;
+        }
+        return self.active_clients.load(.acquire) == 0;
     }
 };
 
-fn acceptLoop(srv: *WebServer) void {
+fn acquireWebSlot(srv: *WebServer) bool {
     while (true) {
-        const client_fd = c_api.acceptClient(srv.listen_fd) orelse break;
+        const cur = srv.active_clients.load(.acquire);
+        if (cur >= MAX_WEB_CLIENTS) return false;
+        if (srv.active_clients.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) return true;
+    }
+}
+
+fn acceptLoop(srv: *WebServer) void {
+    while (!srv.stopping.load(.acquire)) {
+        const client_fd = switch (c_api.acceptClientWithTimeout(srv.listen_fd, 500)) {
+            .client => |fd| fd,
+            .timeout => continue,
+            .closed => break,
+        };
+        if (srv.stopping.load(.acquire) or !acquireWebSlot(srv)) {
+            c_api.writeAll(client_fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch {};
+            c_api.closeFd(client_fd);
+            continue;
+        }
         const t = std.Thread.spawn(.{}, handleClient, .{ srv, client_fd }) catch {
+            _ = srv.active_clients.fetchSub(1, .acq_rel);
             c_api.closeFd(client_fd);
             continue;
         };
@@ -48,6 +86,7 @@ fn acceptLoop(srv: *WebServer) void {
 }
 
 fn handleClient(srv: *WebServer, fd: c_int) void {
+    defer _ = srv.active_clients.fetchSub(1, .acq_rel);
     defer c_api.closeFd(fd);
     c_api.setSocketTimeouts(fd, 15_000);
 
@@ -90,7 +129,9 @@ fn handleClient(srv: *WebServer, fd: c_int) void {
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method = parts.next() orelse return;
     const raw_target = parts.next() orelse return;
-    const path = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    const q_idx = std.mem.indexOfScalar(u8, raw_target, '?');
+    const path = if (q_idx) |q| raw_target[0..q] else raw_target;
+    const query = if (q_idx) |q| raw_target[q + 1 ..] else "";
 
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/")) {
         sendHttp(srv.allocator, fd, 200, "text/html; charset=utf-8", WEB_UI_HTML);
@@ -108,14 +149,16 @@ fn handleClient(srv: *WebServer, fd: c_int) void {
         }
     }
 
-    routeApi(srv, fd, method, path, body);
+    routeApi(srv, fd, method, path, query, body);
 }
 
-fn routeApi(srv: *WebServer, fd: c_int, method: []const u8, path: []const u8, body: []const u8) void {
+fn routeApi(srv: *WebServer, fd: c_int, method: []const u8, path: []const u8, query: []const u8, body: []const u8) void {
     const alloc = srv.allocator;
 
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/status")) {
-        srv.state.refreshStatus();
+        if (std.mem.indexOf(u8, query, "refresh=1") != null) {
+            srv.state.refreshStatus();
+        }
         const json = srv.state.toJson(alloc) catch {
             sendHttp(alloc, fd, 500, "application/json", "{\"error\":\"oom\"}");
             return;
@@ -312,4 +355,18 @@ fn sendHttp(
     if (body.len > 0) {
         c_api.writeAll(fd, body) catch {};
     }
+}
+
+test "WebServer start and graceful stop join cleanly" {
+    const alloc = std.testing.allocator;
+    var st = try state_mod.AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .mock_sdk = true,
+    });
+    defer st.deinit();
+
+    const srv = try WebServer.start(alloc, &st, "127.0.0.1", 0);
+    try std.testing.expect(srv.stop(1000));
+    alloc.destroy(srv);
 }

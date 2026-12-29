@@ -3,11 +3,17 @@ const c_api = @import("c_api.zig");
 const c = c_api.c;
 const state_mod = @import("state.zig");
 
+pub const MAX_PROXY_CLIENTS: usize = 256;
+
 pub const ProxyServer = struct {
     allocator: std.mem.Allocator,
     state: *state_mod.AppState,
     socks_fd: c_int,
     http_fd: c_int,
+    socks_thread: ?std.Thread = null,
+    http_thread: ?std.Thread = null,
+    stopping: std.atomic.Value(bool),
+    active_clients: std.atomic.Value(usize),
 
     pub fn start(
         allocator: std.mem.Allocator,
@@ -24,34 +30,78 @@ pub const ProxyServer = struct {
         errdefer c_api.closeFd(http_fd);
 
         const srv = try allocator.create(ProxyServer);
+        errdefer allocator.destroy(srv);
         srv.* = .{
             .allocator = allocator,
             .state = state,
             .socks_fd = socks_fd,
             .http_fd = http_fd,
+            .stopping = std.atomic.Value(bool).init(false),
+            .active_clients = std.atomic.Value(usize).init(0),
         };
 
-        const t1 = try std.Thread.spawn(.{}, acceptSocksLoop, .{srv});
-        t1.detach();
+        srv.socks_thread = try std.Thread.spawn(.{}, acceptSocksLoop, .{srv});
+        errdefer {
+            srv.stopping.store(true, .release);
+            c_api.shutdownFd(srv.socks_fd);
+            if (srv.socks_thread) |t| {
+                t.join();
+                srv.socks_thread = null;
+            }
+        }
 
-        const t2 = try std.Thread.spawn(.{}, acceptHttpLoop, .{srv});
-        t2.detach();
-
+        srv.http_thread = try std.Thread.spawn(.{}, acceptHttpLoop, .{srv});
         return srv;
     }
 
-    pub fn stop(self: *ProxyServer) void {
+    pub fn stop(self: *ProxyServer, grace_ms: u32) bool {
+        self.stopping.store(true, .release);
+        c_api.shutdownFd(self.socks_fd);
+        c_api.shutdownFd(self.http_fd);
+        if (self.socks_thread) |t| {
+            t.join();
+            self.socks_thread = null;
+        }
+        if (self.http_thread) |t| {
+            t.join();
+            self.http_thread = null;
+        }
         c_api.closeFd(self.socks_fd);
         c_api.closeFd(self.http_fd);
         self.socks_fd = -1;
         self.http_fd = -1;
+
+        var elapsed: u32 = 0;
+        while (elapsed < grace_ms) {
+            if (self.active_clients.load(.acquire) == 0) return true;
+            c_api.sleepMs(20);
+            elapsed += 20;
+        }
+        return self.active_clients.load(.acquire) == 0;
     }
 };
 
-fn acceptSocksLoop(srv: *ProxyServer) void {
+fn acquireProxySlot(srv: *ProxyServer) bool {
     while (true) {
-        const client_fd = c_api.acceptClient(srv.socks_fd) orelse break;
+        const cur = srv.active_clients.load(.acquire);
+        if (cur >= MAX_PROXY_CLIENTS) return false;
+        if (srv.active_clients.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) return true;
+    }
+}
+
+fn acceptSocksLoop(srv: *ProxyServer) void {
+    while (!srv.stopping.load(.acquire)) {
+        const client_fd = switch (c_api.acceptClientWithTimeout(srv.socks_fd, 500)) {
+            .client => |fd| fd,
+            .timeout => continue,
+            .closed => break,
+        };
+        if (srv.stopping.load(.acquire) or !acquireProxySlot(srv)) {
+            c_api.closeFd(client_fd);
+            continue;
+        }
         const t = std.Thread.spawn(.{}, handleSocksClient, .{ srv, client_fd }) catch {
+            _ = srv.active_clients.fetchSub(1, .acq_rel);
             c_api.closeFd(client_fd);
             continue;
         };
@@ -60,9 +110,19 @@ fn acceptSocksLoop(srv: *ProxyServer) void {
 }
 
 fn acceptHttpLoop(srv: *ProxyServer) void {
-    while (true) {
-        const client_fd = c_api.acceptClient(srv.http_fd) orelse break;
+    while (!srv.stopping.load(.acquire)) {
+        const client_fd = switch (c_api.acceptClientWithTimeout(srv.http_fd, 500)) {
+            .client => |fd| fd,
+            .timeout => continue,
+            .closed => break,
+        };
+        if (srv.stopping.load(.acquire) or !acquireProxySlot(srv)) {
+            c_api.writeAll(client_fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch {};
+            c_api.closeFd(client_fd);
+            continue;
+        }
         const t = std.Thread.spawn(.{}, handleHttpProxyClient, .{ srv, client_fd }) catch {
+            _ = srv.active_clients.fetchSub(1, .acq_rel);
             c_api.closeFd(client_fd);
             continue;
         };
@@ -71,6 +131,7 @@ fn acceptHttpLoop(srv: *ProxyServer) void {
 }
 
 fn handleSocksClient(srv: *ProxyServer, client_fd: c_int) void {
+    defer _ = srv.active_clients.fetchSub(1, .acq_rel);
     defer c_api.closeFd(client_fd);
     c_api.setSocketTimeouts(client_fd, 15_000);
 
@@ -160,7 +221,7 @@ fn handleSocksClient(srv: *ProxyServer, client_fd: c_int) void {
     sendSocksReply(client_fd, 0x00);
     // Remove short handshake read timeout before long-lived relay.
     c_api.setSocketTimeouts(client_fd, 0);
-    relayBidirectional(client_fd, upstream_fd);
+    relayBidirectional(srv, client_fd, upstream_fd);
 }
 
 fn sendSocksReply(fd: c_int, rep: u8) void {
@@ -169,6 +230,7 @@ fn sendSocksReply(fd: c_int, rep: u8) void {
 }
 
 fn handleHttpProxyClient(srv: *ProxyServer, client_fd: c_int) void {
+    defer _ = srv.active_clients.fetchSub(1, .acq_rel);
     defer c_api.closeFd(client_fd);
     c_api.setSocketTimeouts(client_fd, 15_000);
 
@@ -224,7 +286,7 @@ fn handleHttpProxyClient(srv: *ProxyServer, client_fd: c_int) void {
         if (total > hdr_end) {
             c_api.writeAll(upstream_fd, buf[hdr_end..total]) catch return;
         }
-        relayBidirectional(client_fd, upstream_fd);
+        relayBidirectional(srv, client_fd, upstream_fd);
         return;
     }
 
@@ -253,7 +315,7 @@ fn handleHttpProxyClient(srv: *ProxyServer, client_fd: c_int) void {
         c_api.writeAll(upstream_fd, buf[hdr_end..total]) catch return;
     }
     c_api.setSocketTimeouts(client_fd, 0);
-    relayBidirectional(client_fd, upstream_fd);
+    relayBidirectional(srv, client_fd, upstream_fd);
 }
 
 pub const HostPort = struct {
@@ -336,7 +398,7 @@ fn rewriteHttpProxyHeader(
     return try out.toOwnedSlice(allocator);
 }
 
-fn relayBidirectional(fd_a: c_int, fd_b: c_int) void {
+fn relayBidirectional(srv: *const ProxyServer, fd_a: c_int, fd_b: c_int) void {
     c_api.setTcpKeepalive(fd_a, 60, 15, 4);
     c_api.setTcpKeepalive(fd_b, 60, 15, 4);
     var a_open = true;
@@ -344,6 +406,8 @@ fn relayBidirectional(fd_a: c_int, fd_b: c_int) void {
     var buf: [16384]u8 = undefined;
 
     while (a_open or b_open) {
+        if (srv.stopping.load(.acquire) or !srv.state.isProxyReady()) break;
+
         var pfds: [2]c.pollfd = undefined;
         var nfds: c.nfds_t = 0;
         var idx_a: ?usize = null;
@@ -361,7 +425,7 @@ fn relayBidirectional(fd_a: c_int, fd_b: c_int) void {
         }
         if (nfds == 0) break;
 
-        const rc = c.poll(&pfds, nfds, 60_000);
+        const rc = c.poll(&pfds, nfds, 1_000);
         if (rc < 0) {
             if (c_api.errnoVal() == @backingInt(c.E.INTR)) continue;
             break;
@@ -419,4 +483,71 @@ test "parseHostPort and parseAbsoluteHttpUrl" {
     defer alloc.free(rw);
     try std.testing.expect(std.mem.startsWith(u8, rw, "GET /?a=1 HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, rw, "Connection: close\r\n\r\n") != null);
+}
+
+test "ProxyServer start and graceful stop join cleanly" {
+    const alloc = std.testing.allocator;
+    var st = try state_mod.AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .mock_sdk = true,
+    });
+    defer st.deinit();
+
+    const srv = try ProxyServer.start(alloc, &st, "127.0.0.1", 0, "127.0.0.1", 0);
+    try std.testing.expect(srv.stop(1000));
+    alloc.destroy(srv);
+}
+
+test "relayBidirectional closes active relay when proxy becomes not ready" {
+    const alloc = std.testing.allocator;
+    var st = try state_mod.AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .mock_sdk = true,
+    });
+    defer st.deinit();
+    st.proxy_ready_atomic.store(true, .release);
+
+    const listen_fd = try c_api.listenTcp("127.0.0.1", 0);
+    defer c_api.closeFd(listen_fd);
+
+    var addr: c.sockaddr.in = undefined;
+    var addr_len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listen_fd, @ptrCast(&addr), &addr_len));
+    const port = std.mem.bigToNative(u16, addr.port);
+
+    const c1 = try c_api.connectTcp("127.0.0.1", port, 2_000);
+    defer c_api.closeFd(c1);
+    const s1 = c_api.acceptClient(listen_fd) orelse return error.AcceptFailed;
+    defer c_api.closeFd(s1);
+
+    const c2 = try c_api.connectTcp("127.0.0.1", port, 2_000);
+    defer c_api.closeFd(c2);
+    const s2 = c_api.acceptClient(listen_fd) orelse return error.AcceptFailed;
+    defer c_api.closeFd(s2);
+
+    const srv = ProxyServer{
+        .allocator = alloc,
+        .state = &st,
+        .socks_fd = -1,
+        .http_fd = -1,
+        .stopping = std.atomic.Value(bool).init(false),
+        .active_clients = std.atomic.Value(usize).init(0),
+    };
+
+    var done = std.atomic.Value(bool).init(false);
+    const RelayRunner = struct {
+        fn run(s: *const ProxyServer, a: c_int, b: c_int, flag: *std.atomic.Value(bool)) void {
+            relayBidirectional(s, a, b);
+            flag.store(true, .release);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, RelayRunner.run, .{ &srv, s1, s2, &done });
+    c_api.sleepMs(100);
+    try std.testing.expect(!done.load(.acquire));
+
+    st.proxy_ready_atomic.store(false, .release);
+    t.join();
+    try std.testing.expect(done.load(.acquire));
 }

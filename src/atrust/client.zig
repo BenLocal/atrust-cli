@@ -49,8 +49,8 @@ pub const Sdk = union(enum) {
     real: atrust_portal.AtrustPortal,
     mock: MockSdk,
 
-    pub fn initReal(core_port: u16) !Sdk {
-        return .{ .real = try atrust_portal.AtrustPortal.init(core_port) };
+    pub fn initReal(allocator: std.mem.Allocator, core_port: u16, state_dir: ?[]const u8) !Sdk {
+        return .{ .real = try atrust_portal.AtrustPortal.init(allocator, core_port, state_dir) };
     }
 
     pub fn initMock() Sdk {

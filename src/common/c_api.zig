@@ -8,6 +8,9 @@ extern "c" fn signal(signum: c_int, handler: SigHandler) SigHandler;
 extern "c" fn ferror(stream: *c.FILE) c_int;
 extern "c" fn fseek(stream: *c.FILE, offset: c_long, whence: c_int) c_int;
 extern "c" fn ftell(stream: *c.FILE) c_long;
+extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+extern "c" fn unlink(path: [*:0]const u8) c_int;
 const has_darwin_arc4random = builtin.os.tag.isDarwin();
 const getrandom = if (has_darwin_arc4random) void else struct {
     extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
@@ -66,6 +69,12 @@ pub fn errnoVal() c_int {
 pub fn closeFd(fd: c_int) void {
     if (fd >= 0) {
         _ = c.close(fd);
+    }
+}
+
+pub fn shutdownFd(fd: c_int) void {
+    if (fd >= 0) {
+        _ = c.shutdown(fd, c.SHUT.RDWR);
     }
 }
 
@@ -165,6 +174,7 @@ pub fn listenTcp(host: []const u8, port: u16) NetError!c_int {
 
         if (c.bind(fd, ai.addr, ai.addrlen) == 0) {
             if (c.listen(fd, 128) == 0) {
+                setNonBlocking(fd, true);
                 return fd;
             }
             closeFd(fd);
@@ -281,11 +291,48 @@ fn connectSockaddr(sa: *const c.sockaddr, salen: c.socklen_t, family: u32, timeo
     return error.ConnectFailed;
 }
 
+pub const AcceptResult = union(enum) {
+    client: c_int,
+    timeout,
+    closed,
+};
+
+pub fn acceptClientWithTimeout(listen_fd: c_int, timeout_ms: i32) AcceptResult {
+    if (listen_fd < 0) return .closed;
+    while (true) {
+        var pfd = [_]c.pollfd{.{
+            .fd = listen_fd,
+            .events = c.POLL.IN,
+            .revents = 0,
+        }};
+        const prc = c.poll(&pfd, 1, timeout_ms);
+        if (prc < 0) {
+            if (errnoVal() == @backingInt(c.E.INTR)) continue;
+            return .closed;
+        }
+        if (prc == 0) return .timeout;
+        if ((pfd[0].revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL)) != 0) {
+            return .closed;
+        }
+        const client_fd = c.accept(listen_fd, null, null);
+        if (client_fd >= 0) {
+            setCloexec(client_fd);
+            setNonBlocking(client_fd, false);
+            return .{ .client = client_fd };
+        }
+        const err = errnoVal();
+        if (err == @backingInt(c.E.INTR)) continue;
+        if (err == @backingInt(c.E.AGAIN)) return .timeout;
+        return .closed;
+    }
+}
+
 pub fn acceptClient(listen_fd: c_int) ?c_int {
     while (true) {
         const client_fd = c.accept(listen_fd, null, null);
         if (client_fd >= 0) {
             setCloexec(client_fd);
+            setNonBlocking(client_fd, false);
             return client_fd;
         }
         const err = errnoVal();
@@ -487,4 +534,33 @@ pub fn writeFileAll(allocator: std.mem.Allocator, path: []const u8, data: []cons
         if (n == 0) return error.WriteFailed;
         written += n;
     }
+}
+
+/// Atomically writes `data` to `path` with `0o600` permissions using a sibling `.tmp` file.
+pub fn writeFilePrivate(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp_path);
+    const tmp_z = try allocator.dupeSentinel(u8, tmp_path, 0);
+    defer allocator.free(tmp_z);
+
+    errdefer _ = unlink(tmp_z.ptr);
+
+    {
+        const fp = c.fopen(tmp_z.ptr, "wb") orelse return error.OpenFailed;
+        errdefer _ = c.fclose(fp);
+
+        var written: usize = 0;
+        while (written < data.len) {
+            const n = c.fwrite(data.ptr + written, 1, data.len - written, fp);
+            if (n == 0) return error.WriteFailed;
+            written += n;
+        }
+        if (c.fclose(fp) != 0) return error.WriteFailed;
+    }
+
+    if (chmod(tmp_z.ptr, 0o600) != 0) return error.ChmodFailed;
+    if (rename(tmp_z.ptr, path_z.ptr) != 0) return error.RenameFailed;
 }

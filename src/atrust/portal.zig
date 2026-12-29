@@ -149,6 +149,25 @@ pub fn normalizeServerUrl(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return try std.fmt.allocPrint(allocator, "https://{s}", .{s});
 }
 
+pub fn extractOrigin(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
+    const parsed = try tls_http.parseUrl(url);
+    const scheme = if (parsed.is_https) "https" else "http";
+    const is_default = (parsed.is_https and parsed.port == 443) or (!parsed.is_https and parsed.port == 80);
+    const is_v6 = std.mem.indexOfScalar(u8, parsed.host, ':') != null;
+    if (is_default) {
+        if (is_v6) return try std.fmt.allocPrint(allocator, "{s}://[{s}]", .{ scheme, parsed.host });
+        return try std.fmt.allocPrint(allocator, "{s}://{s}", .{ scheme, parsed.host });
+    }
+    if (is_v6) return try std.fmt.allocPrint(allocator, "{s}://[{s}]:{d}", .{ scheme, parsed.host, parsed.port });
+    return try std.fmt.allocPrint(allocator, "{s}://{s}:{d}", .{ scheme, parsed.host, parsed.port });
+}
+
+pub fn isPersistentCookieName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "tid") or
+        std.ascii.eqlIgnoreCase(name, "tid.sig") or
+        std.ascii.eqlIgnoreCase(name, "lang");
+}
+
 pub fn appendClientQueryParams(allocator: std.mem.Allocator, path_and_query: []const u8) ![]u8 {
     if (std.mem.indexOf(u8, path_and_query, "clientType=") != null) {
         return try allocator.dupe(u8, path_and_query);
@@ -351,6 +370,8 @@ pub fn parseAuthConfigResponse(allocator: std.mem.Allocator, body: []const u8) !
 pub const AtrustPortal = struct {
     tls: ?tls_http.TlsLib = null,
     configured_core_port: u16 = DEFAULT_CORE_PORT,
+    state_dir: ?[]u8 = null,
+    persistent_loaded: bool = false,
     server_url: ?[]u8 = null,
     cookies: std.ArrayList([]u8) = .empty,
     pub_key: ?[]u8 = null,
@@ -366,20 +387,28 @@ pub const AtrustPortal = struct {
     graph_check_code_enable: bool = false,
     portal_secondary_active: bool = false,
 
-    pub fn init(core_port: u16) !AtrustPortal {
+    pub fn init(allocator: std.mem.Allocator, core_port: u16, state_dir: ?[]const u8) !AtrustPortal {
+        const dir_copy = if (state_dir) |d|
+            if (d.len > 0) try allocator.dupe(u8, d) else null
+        else
+            null;
+        errdefer if (dir_copy) |d| allocator.free(d);
         return .{
             .tls = try tls_http.TlsLib.open(),
             .configured_core_port = if (core_port > 0) core_port else DEFAULT_CORE_PORT,
+            .state_dir = dir_copy,
         };
     }
 
     pub fn deinit(self: *AtrustPortal, allocator: std.mem.Allocator) void {
         self.resetAuthState(allocator);
+        self.clearAllCookies(allocator);
         clearStr(allocator, &self.server_url);
         clearStr(allocator, &self.pub_key);
         clearStr(allocator, &self.client_verify_code);
         clearStr(allocator, &self.guid);
         clearStr(allocator, &self.default_domain);
+        clearStr(allocator, &self.state_dir);
         self.cookies.deinit(allocator);
         if (self.tls) |*t| {
             t.deinit();
@@ -391,7 +420,7 @@ pub const AtrustPortal = struct {
         clearStr(allocator, &self.pending_captcha);
         self.portal_secondary_active = false;
         self.graph_check_code_enable = false;
-        self.clearCookies(allocator);
+        self.clearSessionCookies(allocator);
         clearStr(allocator, &self.anti_replay_rand);
         clearStr(allocator, &self.csrf_token);
         clearStr(allocator, &self.anti_mitm_json);
@@ -401,7 +430,7 @@ pub const AtrustPortal = struct {
         return try allocator.dupe(u8, "atrust-core-https");
     }
 
-    fn clearCookies(self: *AtrustPortal, allocator: std.mem.Allocator) void {
+    fn clearAllCookies(self: *AtrustPortal, allocator: std.mem.Allocator) void {
         for (self.cookies.items) |c_str| {
             @memset(c_str, 0);
             allocator.free(c_str);
@@ -409,29 +438,159 @@ pub const AtrustPortal = struct {
         self.cookies.clearRetainingCapacity();
     }
 
-    pub fn mergeCookies(self: *AtrustPortal, allocator: std.mem.Allocator, set_cookies: []const []const u8) !void {
+    pub fn clearSessionCookies(self: *AtrustPortal, allocator: std.mem.Allocator) void {
+        var idx: usize = 0;
+        while (idx < self.cookies.items.len) {
+            const c_str = self.cookies.items[idx];
+            const eq = std.mem.indexOfScalar(u8, c_str, '=');
+            const name = if (eq) |i| std.mem.trim(u8, c_str[0..i], " \t") else "";
+            if (name.len > 0 and isPersistentCookieName(name)) {
+                idx += 1;
+                continue;
+            }
+            @memset(c_str, 0);
+            allocator.free(c_str);
+            _ = self.cookies.orderedRemove(idx);
+        }
+    }
+
+    pub fn mergeCookies(self: *AtrustPortal, allocator: std.mem.Allocator, set_cookies: []const []const u8) !bool {
+        var persistent_changed = false;
         for (set_cookies) |pair| {
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
             const name = std.mem.trim(u8, pair[0..eq], " \t");
             if (name.len == 0) continue;
+            const val = std.mem.trim(u8, pair[eq + 1 ..], " \t");
+            const is_persistent = isPersistentCookieName(name);
 
-            var replaced = false;
-            for (self.cookies.items) |*existing| {
-                const ex_eq = std.mem.indexOfScalar(u8, existing.*, '=') orelse continue;
-                const ex_name = std.mem.trim(u8, existing.*[0..ex_eq], " \t");
+            var existing_idx: ?usize = null;
+            for (self.cookies.items, 0..) |existing, idx| {
+                const ex_eq = std.mem.indexOfScalar(u8, existing, '=') orelse continue;
+                const ex_name = std.mem.trim(u8, existing[0..ex_eq], " \t");
                 if (std.mem.eql(u8, ex_name, name)) {
-                    const dup = try allocator.dupe(u8, pair);
-                    @memset(existing.*, 0);
-                    allocator.free(existing.*);
-                    existing.* = dup;
-                    replaced = true;
+                    existing_idx = idx;
                     break;
                 }
             }
-            if (!replaced) {
+
+            if (val.len == 0) {
+                if (existing_idx) |idx| {
+                    const old = self.cookies.orderedRemove(idx);
+                    @memset(old, 0);
+                    allocator.free(old);
+                    if (is_persistent) persistent_changed = true;
+                }
+                continue;
+            }
+
+            if (existing_idx) |idx| {
+                if (!std.mem.eql(u8, self.cookies.items[idx], pair)) {
+                    const dup = try allocator.dupe(u8, pair);
+                    @memset(self.cookies.items[idx], 0);
+                    allocator.free(self.cookies.items[idx]);
+                    self.cookies.items[idx] = dup;
+                    if (is_persistent) persistent_changed = true;
+                }
+            } else {
                 try self.cookies.append(allocator, try allocator.dupe(u8, pair));
+                if (is_persistent) persistent_changed = true;
             }
         }
+        return persistent_changed;
+    }
+
+    fn cookieFilePath(self: *const AtrustPortal, allocator: std.mem.Allocator) !?[]u8 {
+        const dir_raw = self.state_dir orelse return null;
+        var dir = std.mem.trim(u8, dir_raw, " \t\r\n");
+        while (dir.len > 1 and dir[dir.len - 1] == '/') {
+            dir = dir[0 .. dir.len - 1];
+        }
+        if (dir.len == 0) return null;
+        return try std.fmt.allocPrint(allocator, "{s}/atrust-cookies.txt", .{dir});
+    }
+
+    pub fn loadPersistentCookies(self: *AtrustPortal, allocator: std.mem.Allocator) void {
+        const srv = self.server_url orelse return;
+        self.persistent_loaded = true;
+        const path = (self.cookieFilePath(allocator) catch return) orelse return;
+        defer allocator.free(path);
+
+        const raw = c_api.readFileAlloc(allocator, path, 256 * 1024) catch return;
+        defer {
+            @memset(raw, 0);
+            allocator.free(raw);
+        }
+
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+            const line_srv = std.mem.trim(u8, line[0..tab], " \t");
+            const pair = std.mem.trim(u8, line[tab + 1 ..], " \t");
+            if (!std.mem.eql(u8, line_srv, srv)) continue;
+
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            const name = std.mem.trim(u8, pair[0..eq], " \t");
+            const val = std.mem.trim(u8, pair[eq + 1 ..], " \t");
+            if (name.len == 0 or val.len == 0 or !isPersistentCookieName(name)) continue;
+
+            var already_present = false;
+            for (self.cookies.items) |existing| {
+                const ex_eq = std.mem.indexOfScalar(u8, existing, '=') orelse continue;
+                const ex_name = std.mem.trim(u8, existing[0..ex_eq], " \t");
+                if (std.mem.eql(u8, ex_name, name)) {
+                    already_present = true;
+                    break;
+                }
+            }
+            if (!already_present) {
+                const dup = allocator.dupe(u8, pair) catch continue;
+                self.cookies.append(allocator, dup) catch allocator.free(dup);
+            }
+        }
+    }
+
+    pub fn savePersistentCookies(self: *const AtrustPortal, allocator: std.mem.Allocator) void {
+        const srv = self.server_url orelse return;
+        const path = (self.cookieFilePath(allocator) catch return) orelse return;
+        defer allocator.free(path);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer {
+            @memset(out.items, 0);
+            out.deinit(allocator);
+        }
+
+        if (c_api.readFileAlloc(allocator, path, 256 * 1024)) |existing_raw| {
+            defer {
+                @memset(existing_raw, 0);
+                allocator.free(existing_raw);
+            }
+            var lines = std.mem.splitScalar(u8, existing_raw, '\n');
+            while (lines.next()) |raw_line| {
+                const line = std.mem.trim(u8, raw_line, " \t\r");
+                if (line.len == 0 or line[0] == '#') continue;
+                const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+                const line_srv = std.mem.trim(u8, line[0..tab], " \t");
+                if (std.mem.eql(u8, line_srv, srv)) continue;
+                out.appendSlice(allocator, line) catch return;
+                out.append(allocator, '\n') catch return;
+            }
+        } else |_| {}
+
+        for (self.cookies.items) |c_str| {
+            const eq = std.mem.indexOfScalar(u8, c_str, '=') orelse continue;
+            const name = std.mem.trim(u8, c_str[0..eq], " \t");
+            const val = std.mem.trim(u8, c_str[eq + 1 ..], " \t");
+            if (name.len == 0 or val.len == 0 or !isPersistentCookieName(name)) continue;
+            out.appendSlice(allocator, srv) catch return;
+            out.append(allocator, '\t') catch return;
+            out.appendSlice(allocator, c_str) catch return;
+            out.append(allocator, '\n') catch return;
+        }
+
+        c_api.writeFilePrivate(allocator, path, out.items) catch {};
     }
 
     pub fn buildCookieHeader(self: *const AtrustPortal, allocator: std.mem.Allocator) !?[]u8 {
@@ -496,7 +655,10 @@ pub const AtrustPortal = struct {
             var tmp: std.ArrayList([]const u8) = .empty;
             defer tmp.deinit(allocator);
             for (resp.set_cookies) |c_str| try tmp.append(allocator, c_str);
-            try self.mergeCookies(allocator, tmp.items);
+            const persistent_changed = try self.mergeCookies(allocator, tmp.items);
+            if (persistent_changed) {
+                self.savePersistentCookies(allocator);
+            }
         }
         return resp;
     }
@@ -507,14 +669,20 @@ pub const AtrustPortal = struct {
         const changed = if (self.server_url) |cur| !std.mem.eql(u8, cur, norm) else true;
         if (changed) {
             self.resetAuthState(allocator);
+            self.clearAllCookies(allocator);
             clearStr(allocator, &self.pub_key);
             clearStr(allocator, &self.client_verify_code);
             clearStr(allocator, &self.guid);
             clearStr(allocator, &self.default_domain);
             clearStr(allocator, &self.server_url);
             self.server_url = norm;
+            self.persistent_loaded = false;
+            self.loadPersistentCookies(allocator);
         } else {
             allocator.free(norm);
+            if (!self.persistent_loaded) {
+                self.loadPersistentCookies(allocator);
+            }
         }
 
         var resp = try self.portalRequest(allocator, "GET", "/passport/v1/public/authConfig?needTicket=1&mod=1", null);
@@ -561,7 +729,7 @@ pub const AtrustPortal = struct {
         const same_server = if (self.server_url) |cur| std.mem.eql(u8, cur, norm) else false;
         allocator.free(norm);
 
-        if (!same_server or self.cookies.items.len == 0 or self.pub_key == null) {
+        if (!same_server or self.cookies.items.len == 0 or self.pub_key == null or self.anti_replay_rand == null) {
             self.fetchAuthConfig(allocator, server) catch |err| {
                 return .{
                     .rc = -1,
@@ -676,11 +844,32 @@ pub const AtrustPortal = struct {
         try body.appendSlice(allocator, data_json);
         try body.append(allocator, '}');
 
+        var origin_hdr: ?[]u8 = null;
+        defer if (origin_hdr) |o| allocator.free(o);
+        var referer_hdr: ?[]u8 = null;
+        defer if (referer_hdr) |r| allocator.free(r);
+        var hdrs: [2]tls_http.Header = undefined;
+        var hdr_count: usize = 0;
+
+        if (self.server_url) |srv| {
+            if (srv.len > 0) {
+                if (extractOrigin(allocator, srv)) |orig| {
+                    origin_hdr = orig;
+                    referer_hdr = try std.fmt.allocPrint(allocator, "{s}/", .{orig});
+                    hdrs[hdr_count] = .{ .name = "Origin", .value = orig };
+                    hdr_count += 1;
+                    hdrs[hdr_count] = .{ .name = "Referer", .value = referer_hdr.? };
+                    hdr_count += 1;
+                } else |_| {}
+            }
+        }
+
         return try tls_http.request(allocator, tls, .{
             .method = "POST",
             .url = url,
             .body = body.items,
             .content_type = "application/json;charset=utf-8",
+            .extra_headers = hdrs[0..hdr_count],
             .timeout_ms = if (std.mem.eql(u8, path, "/v1/detect")) 2000 else 15_000,
         });
     }
@@ -865,6 +1054,7 @@ pub const AtrustPortal = struct {
                 };
             }
         } else {
+            self.resetAuthState(allocator);
             self.fetchAuthConfig(allocator, server) catch |err| {
                 return .{
                     .rc = -1,
@@ -1308,7 +1498,7 @@ pub const AtrustPortal = struct {
 };
 
 pub fn check(allocator: std.mem.Allocator, core_port: u16) ![]u8 {
-    var portal = try AtrustPortal.init(core_port);
+    var portal = try AtrustPortal.init(allocator, core_port, null);
     defer portal.deinit(allocator);
 
     const detected = portal.detectCorePort(allocator) catch null;
@@ -1342,17 +1532,29 @@ pub fn check(allocator: std.mem.Allocator, core_port: u16) ![]u8 {
     );
 }
 
-test "AtrustPortal cookie jar merges and replaces duplicates" {
+test "AtrustPortal cookie jar merges, replaces duplicates, and preserves persistent cookies" {
     const alloc = std.testing.allocator;
     var p: AtrustPortal = .{};
     defer p.deinit(alloc);
 
-    try p.mergeCookies(alloc, &.{ "sid=abc", "lang=zh-cn" });
-    try p.mergeCookies(alloc, &.{ "sid=xyz", "straceid=t1" });
+    try std.testing.expect(!try p.mergeCookies(alloc, &.{"sid=abc"}));
+    try std.testing.expect(try p.mergeCookies(alloc, &.{ "lang=zh-cn", "tid=t1", "tid.sig=s1" }));
+    try std.testing.expect(!try p.mergeCookies(alloc, &.{ "sid=xyz", "straceid=st1" }));
 
-    const hdr = (try p.buildCookieHeader(alloc)).?;
-    defer alloc.free(hdr);
-    try std.testing.expectEqualStrings("sid=xyz; lang=zh-cn; straceid=t1", hdr);
+    const hdr1 = (try p.buildCookieHeader(alloc)).?;
+    defer alloc.free(hdr1);
+    try std.testing.expectEqualStrings("sid=xyz; lang=zh-cn; tid=t1; tid.sig=s1; straceid=st1", hdr1);
+
+    p.clearSessionCookies(alloc);
+    const hdr2 = (try p.buildCookieHeader(alloc)).?;
+    defer alloc.free(hdr2);
+    try std.testing.expectEqualStrings("lang=zh-cn; tid=t1; tid.sig=s1", hdr2);
+
+    // Empty value removes existing cookie.
+    try std.testing.expect(try p.mergeCookies(alloc, &.{"tid="}));
+    const hdr3 = (try p.buildCookieHeader(alloc)).?;
+    defer alloc.free(hdr3);
+    try std.testing.expectEqualStrings("lang=zh-cn; tid.sig=s1", hdr3);
 }
 
 test "formatUsernameWithDomain appends default domain only when missing" {
@@ -1470,4 +1672,62 @@ test "appendClientQueryParams appends SDPClient query params once" {
         "/passport/v1/auth/authCheck?clientType=SDPClient&platform=Linux&lang=zh-CN",
         p3,
     );
+}
+
+test "extractOrigin preserves scheme, host, and non-default port" {
+    const alloc = std.testing.allocator;
+
+    const o1 = try extractOrigin(alloc, "https://vpn.example.com:8000/passport/v1/public/authConfig");
+    defer alloc.free(o1);
+    try std.testing.expectEqualStrings("https://vpn.example.com:8000", o1);
+
+    const o2 = try extractOrigin(alloc, "https://vpn.example.com:443/login");
+    defer alloc.free(o2);
+    try std.testing.expectEqualStrings("https://vpn.example.com", o2);
+
+    const o3 = try extractOrigin(alloc, "http://[::1]:8080/path");
+    defer alloc.free(o3);
+    try std.testing.expectEqualStrings("http://[::1]:8080", o3);
+}
+
+test "persistent cookies round-trip across AtrustPortal instances and survive session clear" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+
+    {
+        var p1 = try AtrustPortal.init(alloc, DEFAULT_CORE_PORT, dir_path);
+        defer p1.deinit(alloc);
+        p1.server_url = try alloc.dupe(u8, "https://vpn.example.com:8000");
+        try std.testing.expect(try p1.mergeCookies(alloc, &.{ "tid=trust-1", "tid.sig=sig-1", "sid=sess-1" }));
+        p1.savePersistentCookies(alloc);
+
+        // Saving a second server should preserve the first server's entries.
+        clearStr(alloc, &p1.server_url);
+        p1.clearAllCookies(alloc);
+        p1.server_url = try alloc.dupe(u8, "https://other.example.com");
+        try std.testing.expect(try p1.mergeCookies(alloc, &.{"tid=other-t"}));
+        p1.savePersistentCookies(alloc);
+    }
+
+    {
+        var p2 = try AtrustPortal.init(alloc, DEFAULT_CORE_PORT, dir_path);
+        defer p2.deinit(alloc);
+        p2.server_url = try alloc.dupe(u8, "https://vpn.example.com:8000");
+        p2.loadPersistentCookies(alloc);
+
+        const hdr = (try p2.buildCookieHeader(alloc)).?;
+        defer alloc.free(hdr);
+        try std.testing.expectEqualStrings("tid=trust-1; tid.sig=sig-1", hdr);
+
+        // Transient session clear keeps persistent cookies intact.
+        _ = try p2.mergeCookies(alloc, &.{"sid=sess-2"});
+        p2.clearSessionCookies(alloc);
+        const hdr_after = (try p2.buildCookieHeader(alloc)).?;
+        defer alloc.free(hdr_after);
+        try std.testing.expectEqualStrings("tid=trust-1; tid.sig=sig-1", hdr_after);
+    }
 }

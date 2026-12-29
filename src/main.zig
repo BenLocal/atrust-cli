@@ -249,6 +249,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
             break :blk std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
         },
         .notify_webhook = envOrNull(env, "ATRUST_NOTIFY_WEBHOOK"),
+        .state_dir = envOrNull(env, "ATRUST_STATE_DIR"),
     };
 
     var i: usize = 0;
@@ -332,6 +333,9 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         } else if (std.mem.eql(u8, a, "--notify-webhook") and i + 1 < args.len) {
             i += 1;
             cfg.notify_webhook = if (args[i].len > 0) args[i] else null;
+        } else if (std.mem.eql(u8, a, "--state-dir") and i + 1 < args.len) {
+            i += 1;
+            cfg.state_dir = if (args[i].len > 0) args[i] else null;
         } else {
             c_api.printErr(alloc, "Unknown serve option: {s}\n", .{a});
             std.process.exit(2);
@@ -339,7 +343,8 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
     }
 
     var state = try state_mod.AppState.init(alloc, cfg);
-    defer state.deinit();
+    var state_cleaned = false;
+    errdefer if (!state_cleaned) state.deinit();
 
     const proxy_srv = try proxy_mod.ProxyServer.start(
         alloc,
@@ -349,16 +354,16 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         cfg.http_proxy_listen,
         cfg.http_proxy_port,
     );
-    defer {
-        proxy_srv.stop();
-        alloc.destroy(proxy_srv);
-    }
+    var proxy_stopped = false;
+    errdefer if (!proxy_stopped) {
+        if (proxy_srv.stop(1000)) alloc.destroy(proxy_srv);
+    };
 
     const web_srv = try web_mod.WebServer.start(alloc, &state, cfg.web_listen, cfg.web_port);
-    defer {
-        web_srv.stop();
-        alloc.destroy(web_srv);
-    }
+    var web_stopped = false;
+    errdefer if (!web_stopped) {
+        if (web_srv.stop(1000)) alloc.destroy(web_srv);
+    };
 
     c_api.installSignalHandler(c_api.c.SIG.INT, handleSignal);
     c_api.installSignalHandler(c_api.c.SIG.TERM, handleSignal);
@@ -394,6 +399,8 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         state.login(cfg.server, cfg.auto_username.?, cfg.auto_password.?, false) catch |err| {
             state.addLog("auto-login failed: {s}", .{@errorName(err)});
         };
+    } else {
+        state.refreshStatus();
     }
 
     while (!stop_requested.load(.acquire)) {
@@ -401,6 +408,26 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         state.tick();
     }
     c_api.printOut(alloc, "shutting down atrust-cli daemon\n", .{});
+
+    const web_drained = web_srv.stop(3000);
+    web_stopped = true;
+    const proxy_drained = proxy_srv.stop(3000);
+    proxy_stopped = true;
+    const hooks_drained = state.waitWebhooks(3000);
+
+    if (web_drained) alloc.destroy(web_srv);
+    if (proxy_drained) alloc.destroy(proxy_srv);
+    if (web_drained and proxy_drained and hooks_drained) {
+        state.deinit();
+        state_cleaned = true;
+    } else {
+        state_cleaned = true;
+        c_api.printErr(
+            alloc,
+            "warning: timed out waiting for background workers during shutdown (web_drained={}, proxy_drained={}, hooks_drained={})\n",
+            .{ web_drained, proxy_drained, hooks_drained },
+        );
+    }
 }
 
 const StatusView = struct {
@@ -856,6 +883,7 @@ fn printHelp() void {
         \\  --keepalive-interval <sec>       TCP probe interval in seconds (default 60, min 10)
         \\  --auto-reconnect                 Auto-reconnect with backoff (halts on 2FA/lockout)
         \\  --notify-webhook <url>           POST JSON alerts on disconnect/2FA/reconnect
+        \\  --state-dir <dir>                Persist trust cookies (or ATRUST_STATE_DIR)
         \\
     );
 }
@@ -894,6 +922,7 @@ test {
     _ = @import("common/tls_http.zig");
     _ = @import("common/state.zig");
     _ = @import("common/proxy.zig");
+    _ = @import("common/web.zig");
     _ = @import("common/cli_client.zig");
     _ = @import("atrust/portal.zig");
     _ = @import("atrust/client.zig");

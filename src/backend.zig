@@ -31,18 +31,20 @@ pub const Backend = union(enum) {
     qax: qax_mod.Qax,
 
     pub fn init(
+        allocator: std.mem.Allocator,
         kind_val: BackendKind,
         mock: bool,
         core_port: u16,
         ecagent_port: u16,
         qax_opts: qax_mod.Options,
+        state_dir: ?[]const u8,
     ) !Backend {
         return switch (kind_val) {
             .atrust => .{
                 .atrust = if (mock)
                     atrust_mod.Sdk.initMock()
                 else
-                    try atrust_mod.Sdk.initReal(core_port),
+                    try atrust_mod.Sdk.initReal(allocator, core_port, state_dir),
             },
             .easyconnect => .{
                 .easyconnect = if (mock)

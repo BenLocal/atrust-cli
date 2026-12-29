@@ -62,9 +62,11 @@ pub const Config = struct {
     keepalive_interval_sec: u32 = 60,
     auto_reconnect: bool = false,
     notify_webhook: ?[]const u8 = null,
+    state_dir: ?[]const u8 = null,
 };
 
 const MAX_LOGS = 40;
+const MAX_WEBHOOK_WORKERS: usize = 8;
 const PORTAL_KEEPALIVE_INTERVAL_SEC: i64 = 45;
 const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -91,9 +93,11 @@ fn isFatalAuthError(rc: i32, msg: []const u8) bool {
 pub const AppState = struct {
     allocator: std.mem.Allocator,
     mutex: c_api.Mutex,
+    backend_mutex: c_api.Mutex,
     backend: backend_mod.Backend,
     cfg: Config,
     proxy_ready_atomic: std.atomic.Value(bool),
+    active_webhooks: std.atomic.Value(usize),
 
     stage: AuthStage = .idle,
     connected: bool = false,
@@ -127,11 +131,13 @@ pub const AppState = struct {
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !AppState {
         var backend = try backend_mod.Backend.init(
+            allocator,
             cfg.backend,
             cfg.mock_sdk,
             cfg.core_port,
             cfg.ecagent_port,
             cfg.qax,
+            cfg.state_dir,
         );
         errdefer backend.deinit(allocator);
 
@@ -141,9 +147,11 @@ pub const AppState = struct {
         var st = AppState{
             .allocator = allocator,
             .mutex = c_api.Mutex.init(),
+            .backend_mutex = c_api.Mutex.init(),
             .backend = backend,
             .cfg = cfg,
             .proxy_ready_atomic = std.atomic.Value(bool).init(cfg.allow_proxy_without_vpn),
+            .active_webhooks = std.atomic.Value(usize).init(0),
             .server = try allocator.dupe(u8, cfg.server),
             .username = try allocator.dupe(u8, cfg.auto_username orelse ""),
             .pending_password = try allocator.dupe(u8, cfg.auto_password orelse ""),
@@ -161,6 +169,7 @@ pub const AppState = struct {
     }
 
     pub fn deinit(self: *AppState) void {
+        self.backend_mutex.lock();
         self.mutex.lock();
         self.backend.deinit(self.allocator);
         self.allocator.free(self.server);
@@ -182,7 +191,19 @@ pub const AppState = struct {
             }
         }
         self.mutex.unlock();
+        self.backend_mutex.unlock();
         self.mutex.deinit();
+        self.backend_mutex.deinit();
+    }
+
+    pub fn waitWebhooks(self: *const AppState, grace_ms: u32) bool {
+        var elapsed: u32 = 0;
+        while (elapsed < grace_ms) {
+            if (self.active_webhooks.load(.acquire) == 0) return true;
+            c_api.sleepMs(20);
+            elapsed += 20;
+        }
+        return self.active_webhooks.load(.acquire) == 0;
     }
 
     fn syncProxyReadyLocked(self: *AppState) void {
@@ -222,15 +243,31 @@ pub const AppState = struct {
         self.appendLogLocked(msg);
     }
 
-    pub fn refreshStatus(self: *AppState) void {
+    fn copyServer(self: *AppState) ?[]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.refreshStatusLocked();
+        if (self.server.len == 0) return null;
+        return self.allocator.dupe(u8, self.server) catch null;
     }
 
-    fn refreshStatusLocked(self: *AppState) void {
-        if (self.server.len == 0) return;
-        const snap = self.backend.queryStatus(self.allocator, self.server) catch return;
+    fn fetchCaptchaIfNeeded(self: *AppState, res: *const types.LoginResult) ?types.CaptchaFetchResult {
+        if (res.rc == 0 or res.next_auth != .captcha) return null;
+        const srv = self.copyServer() orelse return null;
+        defer self.allocator.free(srv);
+        return self.backend.fetchCaptcha(self.allocator, srv) catch null;
+    }
+
+    pub fn refreshStatus(self: *AppState) void {
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
+
+        const server_copy = self.copyServer() orelse return;
+        defer self.allocator.free(server_copy);
+
+        const snap = self.backend.queryStatus(self.allocator, server_copy) catch return;
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
         self.user_status = snap.user_status;
         self.tunnel_status = snap.tunnel_status;
         self.connected = snap.connected;
@@ -259,20 +296,34 @@ pub const AppState = struct {
 
         // 1. EasyConnect portal keepalive (/por/timequery.csp) every 45s.
         {
+            self.backend_mutex.lock();
+            defer self.backend_mutex.unlock();
+
+            var do_keepalive = false;
             self.mutex.lock();
             if (self.connected and self.backend.kind() == .easyconnect and
                 now - self.last_portal_keepalive_ts >= PORTAL_KEEPALIVE_INTERVAL_SEC)
             {
                 self.last_portal_keepalive_ts = now;
+                do_keepalive = true;
+            }
+            self.mutex.unlock();
+
+            if (do_keepalive) {
+                var ka_err_name: ?[]const u8 = null;
                 const active = self.backend.keepalive(self.allocator) catch |err| blk: {
-                    const msg = std.fmt.allocPrint(self.allocator, "portal keepalive warning: {s}", .{@errorName(err)}) catch null;
+                    ka_err_name = @errorName(err);
+                    break :blk true;
+                };
+
+                self.mutex.lock();
+                if (ka_err_name) |ename| {
+                    const msg = std.fmt.allocPrint(self.allocator, "portal keepalive warning: {s}", .{ename}) catch null;
                     if (msg) |m| {
                         defer self.allocator.free(m);
                         self.appendLogLocked(m);
                     }
-                    break :blk true;
-                };
-                if (!active) {
+                } else if (!active) {
                     self.connected = false;
                     self.user_status = 0;
                     self.tunnel_status = 0;
@@ -286,8 +337,8 @@ pub const AppState = struct {
                     }
                     self.fireWebhookLocked("disconnected", "portal keepalive detected session expiry");
                 }
+                self.mutex.unlock();
             }
-            self.mutex.unlock();
         }
 
         // 2. Generic tunnel TCP keepalive probe (performed outside mutex).
@@ -328,44 +379,72 @@ pub const AppState = struct {
 
         // 3. Controlled auto-reconnect after unexpected disconnect.
         {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.backend_mutex.lock();
+            defer self.backend_mutex.unlock();
 
-            if (!self.cfg.auto_reconnect or self.manual_logout or !self.was_connected or
-                self.connected or self.reconnect_halted or self.stage != .idle or
-                now < self.next_reconnect_at or self.server.len == 0 or
-                self.username.len == 0 or self.reconnect_password.len == 0)
+            var srv_copy: ?[]u8 = null;
+            var user_copy: ?[]u8 = null;
+            var pass_copy: ?[]u8 = null;
+            var skip_sec = false;
+            var attempt_num: u32 = 0;
+
+            defer {
+                if (srv_copy) |s| self.allocator.free(s);
+                if (user_copy) |u| self.allocator.free(u);
+                if (pass_copy) |p| {
+                    @memset(p, 0);
+                    self.allocator.free(p);
+                }
+            }
+
             {
-                return;
-            }
+                self.mutex.lock();
+                defer self.mutex.unlock();
 
-            self.reconnect_attempts += 1;
-            if (self.reconnect_attempts > MAX_RECONNECT_ATTEMPTS) {
-                self.reconnect_halted = true;
-                self.setSlice(&self.last_message, "auto-reconnect halted: max attempts reached");
-                self.appendLogLocked("auto-reconnect halted: max attempts reached");
-                self.fireWebhookLocked("reconnect_failed", "max attempts reached");
-                return;
-            }
+                if (!self.cfg.auto_reconnect or self.manual_logout or !self.was_connected or
+                    self.connected or self.reconnect_halted or self.stage != .idle or
+                    now < self.next_reconnect_at or self.server.len == 0 or
+                    self.username.len == 0 or self.reconnect_password.len == 0)
+                {
+                    return;
+                }
 
-            const attempt_msg = std.fmt.allocPrint(
-                self.allocator,
-                "auto-reconnect attempt {d}/{d}",
-                .{ self.reconnect_attempts, MAX_RECONNECT_ATTEMPTS },
-            ) catch null;
-            if (attempt_msg) |m| {
-                defer self.allocator.free(m);
-                self.appendLogLocked(m);
+                self.reconnect_attempts += 1;
+                if (self.reconnect_attempts > MAX_RECONNECT_ATTEMPTS) {
+                    self.reconnect_halted = true;
+                    self.setSlice(&self.last_message, "auto-reconnect halted: max attempts reached");
+                    self.appendLogLocked("auto-reconnect halted: max attempts reached");
+                    self.fireWebhookLocked("reconnect_failed", "max attempts reached");
+                    return;
+                }
+
+                attempt_num = self.reconnect_attempts;
+                srv_copy = self.allocator.dupe(u8, self.server) catch return;
+                user_copy = self.allocator.dupe(u8, self.username) catch return;
+                pass_copy = self.allocator.dupe(u8, self.reconnect_password) catch return;
+                skip_sec = self.skip_secondary;
+
+                const attempt_msg = std.fmt.allocPrint(
+                    self.allocator,
+                    "auto-reconnect attempt {d}/{d}",
+                    .{ attempt_num, MAX_RECONNECT_ATTEMPTS },
+                ) catch null;
+                if (attempt_msg) |m| {
+                    defer self.allocator.free(m);
+                    self.appendLogLocked(m);
+                }
             }
 
             var res = self.backend.loginByPwd(
                 self.allocator,
-                self.server,
-                self.username,
-                self.reconnect_password,
-                self.skip_secondary,
+                srv_copy.?,
+                user_copy.?,
+                pass_copy.?,
+                skip_sec,
             ) catch |err| {
-                self.next_reconnect_at = now + reconnectBackoffSec(self.reconnect_attempts);
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                self.next_reconnect_at = now + reconnectBackoffSec(attempt_num);
                 const err_msg = std.fmt.allocPrint(self.allocator, "auto-reconnect error: {s}", .{@errorName(err)}) catch null;
                 if (err_msg) |m| {
                     defer self.allocator.free(m);
@@ -375,7 +454,13 @@ pub const AppState = struct {
             };
             defer res.deinit(self.allocator);
 
-            self.applyLoginResultLocked(&res, true);
+            var cap_opt = self.fetchCaptchaIfNeeded(&res);
+            defer if (cap_opt) |*c_res| c_res.deinit(self.allocator);
+
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            self.applyLoginResultLocked(&res, true, if (cap_opt) |*c_res| c_res else null);
 
             if (self.stage.needsInteraction()) {
                 self.reconnect_halted = true;
@@ -401,57 +486,104 @@ pub const AppState = struct {
         password: []const u8,
         skip_secondary: bool,
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
 
-        if (server_in) |s| {
-            if (s.len > 0) self.setSlice(&self.server, s);
-        }
-        if (self.server.len == 0) {
-            self.stage = .err;
-            self.last_rc = -2;
-            self.setSlice(&self.last_message, "server URL is required");
-            self.appendLogLocked("login failed: missing server URL");
-            return;
-        }
-        if (username.len > 0) self.setSlice(&self.username, username);
-        if (password.len > 0) {
-            self.setSlice(&self.pending_password, password);
-            if (self.cfg.auto_reconnect) {
-                @memset(self.reconnect_password, 0);
-                self.setSlice(&self.reconnect_password, password);
+        var srv_copy: ?[]u8 = null;
+        var user_copy: ?[]u8 = null;
+        var pass_copy: ?[]u8 = null;
+        defer {
+            if (srv_copy) |s| self.allocator.free(s);
+            if (user_copy) |u| self.allocator.free(u);
+            if (pass_copy) |p| {
+                @memset(p, 0);
+                self.allocator.free(p);
             }
         }
-        self.manual_logout = false;
-        self.reconnect_halted = false;
-        self.reconnect_attempts = 0;
-        self.next_reconnect_at = 0;
-        self.skip_secondary = skip_secondary;
-        self.connected = false;
-        self.syncProxyReadyLocked();
-        self.stage = .connecting;
-        self.setSlice(&self.last_message, "authenticating with password...");
-        self.appendLogLocked("starting password login");
+
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            if (server_in) |s| {
+                if (s.len > 0) self.setSlice(&self.server, s);
+            }
+            if (self.server.len == 0) {
+                self.stage = .err;
+                self.last_rc = -2;
+                self.setSlice(&self.last_message, "server URL is required");
+                self.appendLogLocked("login failed: missing server URL");
+                return;
+            }
+            if (username.len > 0) self.setSlice(&self.username, username);
+            if (password.len > 0) {
+                self.setSlice(&self.pending_password, password);
+                if (self.cfg.auto_reconnect) {
+                    @memset(self.reconnect_password, 0);
+                    self.setSlice(&self.reconnect_password, password);
+                }
+            } else if (self.pending_password.len == 0) {
+                if (self.reconnect_password.len > 0) {
+                    self.setSlice(&self.pending_password, self.reconnect_password);
+                } else if (self.cfg.auto_password) |ap| {
+                    if (ap.len > 0) {
+                        self.setSlice(&self.pending_password, ap);
+                        if (self.cfg.auto_reconnect) {
+                            @memset(self.reconnect_password, 0);
+                            self.setSlice(&self.reconnect_password, ap);
+                        }
+                    }
+                }
+            }
+            if (self.pending_password.len == 0) {
+                self.stage = .err;
+                self.last_rc = -2;
+                self.setSlice(&self.last_message, "password is required");
+                self.appendLogLocked("login failed: missing password");
+                return;
+            }
+            self.manual_logout = false;
+            self.reconnect_halted = false;
+            self.reconnect_attempts = 0;
+            self.next_reconnect_at = 0;
+            self.skip_secondary = skip_secondary;
+            self.connected = false;
+            self.syncProxyReadyLocked();
+            self.stage = .connecting;
+            self.setSlice(&self.last_message, "authenticating with password...");
+            self.appendLogLocked("starting password login");
+
+            srv_copy = try self.allocator.dupe(u8, self.server);
+            user_copy = try self.allocator.dupe(u8, self.username);
+            pass_copy = try self.allocator.dupe(u8, self.pending_password);
+        }
 
         var res = try self.backend.loginByPwd(
             self.allocator,
-            self.server,
-            self.username,
-            self.pending_password,
+            srv_copy.?,
+            user_copy.?,
+            pass_copy.?,
             skip_secondary,
         );
         defer res.deinit(self.allocator);
 
-        self.applyLoginResultLocked(&res, true);
+        var cap_opt = self.fetchCaptchaIfNeeded(&res);
+        defer if (cap_opt) |*c_res| c_res.deinit(self.allocator);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.applyLoginResultLocked(&res, true, if (cap_opt) |*c_res| c_res else null);
     }
 
     pub fn sendSms(self: *AppState) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
 
         var res = try self.backend.fetchSms(self.allocator);
         defer res.deinit(self.allocator);
 
+        self.mutex.lock();
+        defer self.mutex.unlock();
         self.last_rc = res.rc;
         if (res.phone_hint) |p| self.setSlice(&self.phone_hint, p);
         if (res.rc == 0) {
@@ -472,39 +604,66 @@ pub const AppState = struct {
     }
 
     pub fn submitSms(self: *AppState, code: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
 
         var res = try self.backend.loginBySms(self.allocator, code);
         defer res.deinit(self.allocator);
-        self.applyLoginResultLocked(&res, false);
+
+        var cap_opt = self.fetchCaptchaIfNeeded(&res);
+        defer if (cap_opt) |*c_res| c_res.deinit(self.allocator);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.applyLoginResultLocked(&res, false, if (cap_opt) |*c_res| c_res else null);
     }
 
     pub fn submitTotp(self: *AppState, token: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
 
         var res = try self.backend.loginByTotp(self.allocator, token);
         defer res.deinit(self.allocator);
-        self.applyLoginResultLocked(&res, false);
+
+        var cap_opt = self.fetchCaptchaIfNeeded(&res);
+        defer if (cap_opt) |*c_res| c_res.deinit(self.allocator);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.applyLoginResultLocked(&res, false, if (cap_opt) |*c_res| c_res else null);
     }
 
     pub fn submitRadius(self: *AppState, token: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
 
         var res = try self.backend.loginByRadius(self.allocator, token);
         defer res.deinit(self.allocator);
-        self.applyLoginResultLocked(&res, false);
+
+        var cap_opt = self.fetchCaptchaIfNeeded(&res);
+        defer if (cap_opt) |*c_res| c_res.deinit(self.allocator);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.applyLoginResultLocked(&res, false, if (cap_opt) |*c_res| c_res else null);
     }
 
     pub fn fetchCaptcha(self: *AppState) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
 
-        var cap = try self.backend.fetchCaptcha(self.allocator, self.server);
+        const server_copy = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            break :blk try self.allocator.dupe(u8, self.server);
+        };
+        defer self.allocator.free(server_copy);
+
+        var cap = try self.backend.fetchCaptcha(self.allocator, server_copy);
         defer cap.deinit(self.allocator);
 
+        self.mutex.lock();
+        defer self.mutex.unlock();
         self.last_rc = cap.rc;
         if (cap.rc == 0) {
             self.setSlice(&self.captcha_mime, cap.mime);
@@ -521,45 +680,108 @@ pub const AppState = struct {
     }
 
     pub fn submitCaptcha(self: *AppState, code: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
 
         var chk = try self.backend.checkCaptcha(self.allocator, code);
         defer chk.deinit(self.allocator);
 
-        self.last_rc = chk.rc;
         if (chk.rc != 0) {
+            const srv_copy = self.copyServer();
+            defer if (srv_copy) |s| self.allocator.free(s);
+
+            var cap_opt: ?types.CaptchaFetchResult = if (srv_copy) |s|
+                self.backend.fetchCaptcha(self.allocator, s) catch null
+            else
+                null;
+            defer if (cap_opt) |*c_res| c_res.deinit(self.allocator);
+
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.last_rc = chk.rc;
             self.stage = .need_captcha;
             self.setSlice(&self.last_message, chk.error_message orelse "captcha check failed");
             self.appendLogLocked("graphic captcha verification failed");
+            if (cap_opt) |*c_res| {
+                if (c_res.rc == 0) {
+                    self.setSlice(&self.captcha_mime, c_res.mime);
+                    self.setSlice(&self.captcha_b64, c_res.image_data);
+                    self.setSlice(&self.captcha_id, c_res.captcha_id orelse "");
+                }
+            }
             return;
         }
 
-        self.setSlice(&self.captcha_b64, "");
-        self.setSlice(&self.captcha_mime, "");
-        self.appendLogLocked("graphic captcha verified");
-
-        if (self.username.len > 0 and self.pending_password.len > 0 and self.server.len > 0) {
-            var res = try self.backend.loginByPwd(
-                self.allocator,
-                self.server,
-                self.username,
-                self.pending_password,
-                self.skip_secondary,
-            );
-            defer res.deinit(self.allocator);
-            self.applyLoginResultLocked(&res, true);
-        } else {
-            self.stage = .idle;
-            self.setSlice(&self.last_message, "captcha verified; submit username & password");
+        var srv_copy: ?[]u8 = null;
+        var user_copy: ?[]u8 = null;
+        var pass_copy: ?[]u8 = null;
+        var skip_sec = false;
+        defer {
+            if (srv_copy) |s| self.allocator.free(s);
+            if (user_copy) |u| self.allocator.free(u);
+            if (pass_copy) |p| {
+                @memset(p, 0);
+                self.allocator.free(p);
+            }
         }
+
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.last_rc = chk.rc;
+            self.setSlice(&self.captcha_b64, "");
+            self.setSlice(&self.captcha_mime, "");
+            self.setSlice(&self.captcha_id, "");
+            self.appendLogLocked("graphic captcha verified");
+
+            const effective_pwd: []const u8 = if (self.pending_password.len > 0)
+                self.pending_password
+            else if (self.reconnect_password.len > 0)
+                self.reconnect_password
+            else
+                self.cfg.auto_password orelse "";
+
+            if (self.username.len > 0 and effective_pwd.len > 0 and self.server.len > 0) {
+                if (self.pending_password.len == 0) {
+                    self.setSlice(&self.pending_password, effective_pwd);
+                }
+                srv_copy = try self.allocator.dupe(u8, self.server);
+                user_copy = try self.allocator.dupe(u8, self.username);
+                pass_copy = try self.allocator.dupe(u8, effective_pwd);
+                skip_sec = self.skip_secondary;
+            } else {
+                self.stage = .idle;
+                self.setSlice(&self.last_message, "captcha verified; submit username & password");
+                return;
+            }
+        }
+
+        var res = try self.backend.loginByPwd(
+            self.allocator,
+            srv_copy.?,
+            user_copy.?,
+            pass_copy.?,
+            skip_sec,
+        );
+        defer res.deinit(self.allocator);
+
+        var cap_opt = self.fetchCaptchaIfNeeded(&res);
+        defer if (cap_opt) |*c_res| c_res.deinit(self.allocator);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.applyLoginResultLocked(&res, true, if (cap_opt) |*c_res| c_res else null);
     }
 
     pub fn logout(self: *AppState) void {
+        self.backend_mutex.lock();
+        defer self.backend_mutex.unlock();
+
+        const rc = self.backend.logout(self.allocator);
+
         self.mutex.lock();
         defer self.mutex.unlock();
-
-        self.last_rc = self.backend.logout(self.allocator);
+        self.last_rc = rc;
         self.connected = false;
         self.syncProxyReadyLocked();
         self.user_status = 0;
@@ -578,11 +800,18 @@ pub const AppState = struct {
         self.setSlice(&self.reconnect_password, "");
         self.setSlice(&self.phone_hint, "");
         self.setSlice(&self.captcha_b64, "");
+        self.setSlice(&self.captcha_mime, "");
+        self.setSlice(&self.captcha_id, "");
         self.setSlice(&self.last_message, "logged out");
         self.appendLogLocked("logged out");
     }
 
-    fn applyLoginResultLocked(self: *AppState, res: *const types.LoginResult, from_pwd: bool) void {
+    fn applyLoginResultLocked(
+        self: *AppState,
+        res: *const types.LoginResult,
+        from_pwd: bool,
+        prefetched_captcha: ?*const types.CaptchaFetchResult,
+    ) void {
         self.last_rc = res.rc;
         if (res.phone_hint) |p| self.setSlice(&self.phone_hint, p);
 
@@ -649,9 +878,7 @@ pub const AppState = struct {
         // Non-zero rc: check whether it's a captcha challenge or failed attempt.
         if (res.next_auth == .captcha) {
             self.stage = .need_captcha;
-            var cap = self.backend.fetchCaptcha(self.allocator, self.server) catch null;
-            if (cap) |*c_res| {
-                defer c_res.deinit(self.allocator);
+            if (prefetched_captcha) |c_res| {
                 if (c_res.rc == 0) {
                     self.setSlice(&self.captcha_mime, c_res.mime);
                     self.setSlice(&self.captcha_b64, c_res.image_data);
@@ -746,13 +973,21 @@ pub const AppState = struct {
         const raw_url = self.cfg.notify_webhook orelse return;
         if (raw_url.len == 0) return;
 
+        while (true) {
+            const cur = self.active_webhooks.load(.acquire);
+            if (cur >= MAX_WEBHOOK_WORKERS) return;
+            if (self.active_webhooks.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) break;
+        }
+        errdefer _ = self.active_webhooks.fetchSub(1, .acq_rel);
+
         const url_copy = self.allocator.dupe(u8, raw_url) catch return;
         errdefer self.allocator.free(url_copy);
 
         const payload = self.buildWebhookPayloadLocked(event, detail) catch return;
         errdefer self.allocator.free(payload);
 
-        const t = std.Thread.spawn(.{}, sendWebhookWorker, .{ self.allocator, url_copy, payload }) catch {
+        const t = std.Thread.spawn(.{}, sendWebhookWorker, .{ self.allocator, &self.active_webhooks, url_copy, payload }) catch {
+            _ = self.active_webhooks.fetchSub(1, .acq_rel);
             self.allocator.free(url_copy);
             self.allocator.free(payload);
             return;
@@ -791,7 +1026,13 @@ pub const AppState = struct {
     }
 };
 
-fn sendWebhookWorker(allocator: std.mem.Allocator, url: []u8, payload: []u8) void {
+fn sendWebhookWorker(
+    allocator: std.mem.Allocator,
+    active_webhooks: *std.atomic.Value(usize),
+    url: []u8,
+    payload: []u8,
+) void {
+    defer _ = active_webhooks.fetchSub(1, .acq_rel);
     defer allocator.free(url);
     defer allocator.free(payload);
 
@@ -991,4 +1232,107 @@ test "auto-reconnect halts immediately when secondary auth is required" {
     st.tick();
     try std.testing.expectEqual(AuthStage.need_sms, st.stage);
     try std.testing.expectEqual(@as(u32, 1), st.reconnect_attempts);
+}
+
+test "failed captcha check stays in need_captcha and refreshes captcha" {
+    const alloc = std.testing.allocator;
+    var st = try AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .mock_sdk = true,
+    });
+    defer st.deinit();
+
+    try st.login(null, "bob-captcha", "pw123", false);
+    try std.testing.expectEqual(AuthStage.need_captcha, st.stage);
+    const first_id = try alloc.dupe(u8, st.captcha_id);
+    defer alloc.free(first_id);
+    try std.testing.expect(first_id.len > 0);
+
+    try st.submitCaptcha("0000");
+    try std.testing.expectEqual(AuthStage.need_captcha, st.stage);
+    try std.testing.expect(st.last_rc != 0);
+    try std.testing.expect(std.mem.indexOf(u8, st.last_message, "invalid graphic captcha") != null);
+    try std.testing.expect(st.captcha_id.len > 0);
+    try std.testing.expect(!std.mem.eql(u8, first_id, st.captcha_id));
+}
+
+test "toJson does not block when backend_mutex is held" {
+    const alloc = std.testing.allocator;
+    var st = try AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .mock_sdk = true,
+    });
+    defer st.deinit();
+
+    st.backend_mutex.lock();
+    defer st.backend_mutex.unlock();
+
+    const json = try st.toJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"stage\":\"idle\"") != null);
+}
+
+test "re-login with empty password falls back to configured password and errors when absent" {
+    const alloc = std.testing.allocator;
+    var st = try AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .auto_username = "alice",
+        .auto_password = "pw123",
+        .auto_reconnect = true,
+        .mock_sdk = true,
+    });
+    defer st.deinit();
+
+    // Connect once; pending_password is cleared on success.
+    try st.login(null, "alice", "pw123", false);
+    try std.testing.expectEqual(AuthStage.connected, st.stage);
+    try std.testing.expectEqual(@as(usize, 0), st.pending_password.len);
+
+    // Re-login with empty password succeeds via reconnect_password / auto_password fallback.
+    st.backend.atrust.mock.connected = false;
+    try st.login(null, "", "", false);
+    try std.testing.expectEqual(AuthStage.connected, st.stage);
+
+    // Manual logout wipes reconnect_password, but auto_password still satisfies explicit login.
+    st.logout();
+    try std.testing.expectEqual(@as(usize, 0), st.reconnect_password.len);
+    try st.login(null, "", "", false);
+    try std.testing.expectEqual(AuthStage.connected, st.stage);
+
+    // Without any configured/saved password, empty password fails cleanly without hitting backend.
+    var st_no_pwd = try AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .mock_sdk = true,
+    });
+    defer st_no_pwd.deinit();
+    try st_no_pwd.login(null, "alice", "", false);
+    try std.testing.expectEqual(AuthStage.err, st_no_pwd.stage);
+    try std.testing.expectEqualStrings("password is required", st_no_pwd.last_message);
+}
+
+test "submitCaptcha completes login using reconnect_password when pending_password was cleared" {
+    const alloc = std.testing.allocator;
+    var st = try AppState.init(alloc, .{
+        .backend = .atrust,
+        .server = "https://vpn.example.com",
+        .auto_username = "bob-captcha",
+        .auto_password = "pw123",
+        .auto_reconnect = true,
+        .mock_sdk = true,
+    });
+    defer st.deinit();
+
+    try st.login(null, "bob-captcha", "pw123", false);
+    try std.testing.expectEqual(AuthStage.need_captcha, st.stage);
+
+    // Simulate cleared pending_password (e.g., UI re-login path) while reconnect_password remains.
+    @memset(st.pending_password, 0);
+    st.setSlice(&st.pending_password, "");
+
+    try st.submitCaptcha("4829");
+    try std.testing.expectEqual(AuthStage.need_sms, st.stage);
 }
