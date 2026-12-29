@@ -107,6 +107,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnspr4 \
     libnss3 \
     libpango-1.0-0 \
+    libproxy1v5 \
     libx11-6 \
     libxcb1 \
     libxcomposite1 \
