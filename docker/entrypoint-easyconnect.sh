@@ -112,7 +112,8 @@ for _i in $(seq 40); do
 done
 
 kill -STOP "$ECAGENT_PID" 2>/dev/null || true
-pkill -9 -x svpnservice CSClient 2>/dev/null || true
+pkill -9 -x svpnservice 2>/dev/null || true
+pkill -9 -x CSClient 2>/dev/null || true
 "$EC_BIN/svpnservice" -h "$EC_ROOT/resources" > /var/log/svpnservice.log 2>&1 &
 SVPN_PID=$!
 PIDS+=("$SVPN_PID")
@@ -126,8 +127,10 @@ for _i in $(seq 60); do
 done
 kill -CONT "$ECAGENT_PID" 2>/dev/null || true
 
+ecagent_ready=0
 for _i in $(seq 40); do
     if (echo >/dev/tcp/127.0.0.1/"$ECAGENT_PORT") >/dev/null 2>&1; then
+        ecagent_ready=1
         break
     fi
     if ! proc_alive ECAgent "$ECAGENT_PID"; then
@@ -137,6 +140,11 @@ for _i in $(seq 40); do
     fi
     sleep 0.25
 done
+if [ "$ecagent_ready" != "1" ]; then
+    echo "[entrypoint] ERROR: timed out waiting for ECAgent port $ECAGENT_PORT" >&2
+    tail -n 30 /var/log/ecagent.log >&2 || true
+    exit 1
+fi
 
 echo "[entrypoint] Checking EasyConnect ECAgent..."
 /usr/local/bin/atrust-cli sdk-check --backend easyconnect --ecagent-port "$ECAGENT_PORT"

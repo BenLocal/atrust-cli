@@ -139,6 +139,7 @@ RUN sh -c 'set -e; for f in /opt/packages/*.deb; do [ -e "$f" ] || continue; dpk
 
 ENV ATRUST_BACKEND=atrust \
     ATRUST_CORE_PORT=54630 \
+    ATRUST_STATE_DIR=/var/lib/atrust-cli \
     ATRUST_WEB_LISTEN=0.0.0.0 \
     ATRUST_WEB_PORT=8080 \
     ATRUST_SOCKS_LISTEN=0.0.0.0 \

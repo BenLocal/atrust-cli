@@ -81,9 +81,11 @@ echo "[entrypoint] Starting QiAnXin vpncore..."
 VPNCORE_PID=$!
 PIDS+=("$VPNCORE_PID")
 
+vpncore_ready=0
 for _i in $(seq 60); do
     if (echo >/dev/tcp/127.0.0.1/"$QAX_CONTROL_PORT") >/dev/null 2>&1; then
         if [ -s "$PROXY_INFO_FILE" ] || grep -qaE 'sp_proxy_port is [0-9]+|Listening tcpv4 succeeded: 127\.0\.0\.1:[0-9]+' "$VPNCORE_LOG" 2>/dev/null; then
+            vpncore_ready=1
             break
         fi
     fi
@@ -94,6 +96,11 @@ for _i in $(seq 60); do
     fi
     sleep 0.5
 done
+if [ "$vpncore_ready" != "1" ]; then
+    echo "[entrypoint] ERROR: timed out waiting for vpncore control port $QAX_CONTROL_PORT" >&2
+    tail -n 30 "$VPNCORE_LOG" >&2 || true
+    exit 1
+fi
 
 echo "[entrypoint] Checking QiAnXin vpncore..."
 /usr/local/bin/atrust-cli sdk-check --backend qax --qax-control-port "$QAX_CONTROL_PORT"

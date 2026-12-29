@@ -15,6 +15,12 @@ cleanup() {
     pkill -x aTrustXtunnel-64 2>/dev/null || true
     pkill -x aTrustAgent 2>/dev/null || true
 }
+
+proc_alive() {
+    local pattern="$1"
+    local pid="${2:-}"
+    { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || pgrep -f "$pattern" >/dev/null 2>&1
+}
 trap cleanup EXIT INT TERM
 
 if [ "${ATRUST_MOCK_SDK:-0}" = "1" ]; then
@@ -88,22 +94,30 @@ if [ -x /usr/share/sangfor/aTrust/resources/bin/aTrustAgent ]; then
         gosu sangfor /usr/share/sangfor/aTrust/resources/bin/aTrustAgent --plugin plugins/aTrustCore --enable-http --enable-event-center >/var/log/atrust-core.log 2>&1 &
         CORE_PID=$!
         PIDS+=("$CORE_PID")
+        core_ready=0
         for _i in $(seq 30); do
             if (echo >/dev/tcp/127.0.0.1/"${ATRUST_CORE_PORT:-54630}") >/dev/null 2>&1; then
+                core_ready=1
                 break
             fi
-            if [ -n "${DAEMON_PID:-}" ] && ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+            if ! proc_alive "plugin-daemon" "${DAEMON_PID:-}"; then
                 echo "[entrypoint] ERROR: aTrustAgent plugin-daemon exited during startup" >&2
                 tail -n 30 /var/log/atrust-daemon.log >&2 || true
                 exit 1
             fi
-            if [ -n "${CORE_PID:-}" ] && ! kill -0 "$CORE_PID" 2>/dev/null; then
+            if ! proc_alive "aTrustCore" "${CORE_PID:-}"; then
                 echo "[entrypoint] ERROR: aTrustCore exited during startup" >&2
                 tail -n 30 /var/log/atrust-core.log >&2 || true
                 exit 1
             fi
             sleep 0.5
         done
+        if [ "$core_ready" != "1" ]; then
+            echo "[entrypoint] ERROR: timed out waiting for aTrustCore port ${ATRUST_CORE_PORT:-54630}" >&2
+            tail -n 30 /var/log/atrust-daemon.log >&2 || true
+            tail -n 30 /var/log/atrust-core.log >&2 || true
+            exit 1
+        fi
     fi
 fi
 
@@ -126,20 +140,24 @@ fi
 echo "[entrypoint] Checking aTrustCore & libssl..."
 /usr/local/bin/atrust-cli sdk-check --backend atrust --core-port "${ATRUST_CORE_PORT:-54630}"
 
+mkdir -p "${ATRUST_STATE_DIR:-/var/lib/atrust-cli}"
+
 echo "[entrypoint] Launching atrust-cli serve --backend atrust..."
 /usr/local/bin/atrust-cli serve --backend atrust --core-port "${ATRUST_CORE_PORT:-54630}" "$@" &
 MAIN_PID=$!
 PIDS+=("$MAIN_PID")
 
 while kill -0 "$MAIN_PID" 2>/dev/null; do
-    if [ -n "${DAEMON_PID:-}" ] && ! kill -0 "$DAEMON_PID" 2>/dev/null; then
-        echo "[entrypoint] ERROR: aTrustAgent plugin-daemon (pid $DAEMON_PID) exited unexpectedly; stopping daemon for container restart" >&2
+    if ! proc_alive "plugin-daemon" "${DAEMON_PID:-}"; then
+        echo "[entrypoint] ERROR: aTrustAgent plugin-daemon exited unexpectedly; stopping daemon for container restart" >&2
+        tail -n 30 /var/log/atrust-daemon.log >&2 || true
         kill "$MAIN_PID" 2>/dev/null || true
         wait "$MAIN_PID" 2>/dev/null || true
         exit 1
     fi
-    if [ -n "${CORE_PID:-}" ] && ! kill -0 "$CORE_PID" 2>/dev/null; then
-        echo "[entrypoint] ERROR: aTrustCore (pid $CORE_PID) exited unexpectedly; stopping daemon for container restart" >&2
+    if ! proc_alive "aTrustCore" "${CORE_PID:-}"; then
+        echo "[entrypoint] ERROR: aTrustCore exited unexpectedly; stopping daemon for container restart" >&2
+        tail -n 30 /var/log/atrust-core.log >&2 || true
         kill "$MAIN_PID" 2>/dev/null || true
         wait "$MAIN_PID" 2>/dev/null || true
         exit 1
