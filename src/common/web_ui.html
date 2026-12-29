@@ -132,15 +132,58 @@
     }
     .captcha-box {
       display: flex;
-      align-items: center;
-      gap: 10px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 12px;
       margin: 8px 0;
     }
-    .captcha-box img {
-      height: 46px;
+    .captcha-stage {
+      position: relative;
+      display: inline-block;
+      line-height: 0;
+      user-select: none;
       border-radius: 6px;
+      overflow: hidden;
       border: 1px solid #334155;
       background: #0f172a;
+    }
+    .captcha-stage.clickable {
+      cursor: crosshair;
+    }
+    .captcha-stage img {
+      display: block;
+      width: auto;
+      height: auto;
+      max-width: 100%;
+    }
+    .captcha-markers {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .captcha-dot {
+      position: absolute;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: rgba(56, 189, 248, 0.92);
+      color: #082f49;
+      border: 2px solid #f8fafc;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 20px;
+      text-align: center;
+      transform: translate(-50%, -50%);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+    }
+    details.captcha-fallback {
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    details.captcha-fallback summary {
+      cursor: pointer;
     }
     .hidden { display: none; }
     .banner {
@@ -217,14 +260,33 @@
   <div id="captchaCard" class="card highlight hidden" style="margin-top:16px;">
     <h2>需要图形验证码（Captcha）</h2>
     <div class="captcha-box">
-      <img id="captchaImg" alt="图形验证码" class="hidden">
-      <button class="secondary" onclick="fetchCaptcha()">获取 / 刷新图片</button>
+      <div id="captchaStage" class="captcha-stage hidden">
+        <img id="captchaImg" alt="图形验证码" draggable="false" class="hidden">
+        <div id="captchaMarkers" class="captcha-markers"></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;">
+        <button class="secondary" onclick="fetchCaptcha()">获取 / 刷新图片</button>
+        <div id="captchaClickControls" class="hidden">
+          <div id="captchaClickHint" class="kv" style="margin-bottom:8px;">请按图片底部提示依次点击 3 个位置（已点 0/3）</div>
+          <div class="row" style="margin-top:0;">
+            <button class="secondary" onclick="undoCaptchaPoint()">撤销一点</button>
+            <button class="secondary" onclick="clearCaptchaPoints()">清空重选</button>
+          </div>
+        </div>
+      </div>
     </div>
     <pre id="captchaRaw" class="hidden"></pre>
-    <div class="row">
+    <div id="captchaTextRow" class="row">
       <input id="captchaInput" type="text" placeholder="输入图中验证码" style="max-width:220px;">
       <button onclick="verifyCaptcha()">提交图形验证码</button>
     </div>
+    <details id="captchaTextFallback" class="captcha-fallback hidden">
+      <summary>高级：手动输入验证码 / JSON 坐标</summary>
+      <div class="row">
+        <input id="captchaFallbackInput" type="text" placeholder='文本验证码或 {"coordinates":...}' style="max-width:300px;">
+        <button class="secondary" onclick="verifyCaptchaFallback()">手动提交</button>
+      </div>
+    </details>
   </div>
 
   <div id="smsCard" class="card highlight hidden" style="margin-top:16px;">
@@ -271,6 +333,13 @@
 
 <script>
 let initialPrefilled = false;
+let currentBackend = 'atrust';
+let lastCaptchaB64 = '';
+let captchaClickMode = false;
+let clickPoints = [];
+let captchaBusy = false;
+let captchaLoadedAt = 0;
+let autoRefreshedStaleCaptcha = false;
 
 function getToken() { return localStorage.getItem('atrust_web_token') || ''; }
 function saveToken() {
@@ -301,7 +370,117 @@ async function api(path, method = 'GET', body = null) {
   return data;
 }
 
+function getCaptchaTimestamp(s) {
+  const logs = s.logs || [];
+  for (let i = logs.length - 1; i >= 0; i--) {
+    if (logs[i].includes('captcha')) {
+      const m = logs[i].match(/^\[(\d+)\]/);
+      if (m) return Number(m[1]);
+    }
+  }
+  return s.updated_at || 0;
+}
+
+function updateClickHint(customText = null) {
+  const hint = document.getElementById('captchaClickHint');
+  if (!hint) return;
+  if (customText !== null) {
+    hint.textContent = customText;
+    return;
+  }
+  hint.textContent = `请按图片底部提示依次点击 3 个位置（已点 ${clickPoints.length}/3）`;
+}
+
+function renderCaptchaMarkers() {
+  const markers = document.getElementById('captchaMarkers');
+  const img = document.getElementById('captchaImg');
+  if (!markers || !img) return;
+  markers.innerHTML = '';
+  const nw = img.naturalWidth || 272;
+  const nh = img.naturalHeight || 192;
+  const rw = img.clientWidth || nw;
+  const rh = img.clientHeight || nh;
+  clickPoints.forEach((pt, idx) => {
+    const dot = document.createElement('span');
+    dot.className = 'captcha-dot';
+    dot.textContent = String(idx + 1);
+    dot.style.left = `${(pt[0] / nw) * rw}px`;
+    dot.style.top = `${(pt[1] / nh) * rh}px`;
+    markers.appendChild(dot);
+  });
+  if (!captchaBusy) updateClickHint();
+}
+
+function undoCaptchaPoint() {
+  if (captchaBusy || clickPoints.length === 0) return;
+  clickPoints.pop();
+  renderCaptchaMarkers();
+}
+
+function clearCaptchaPoints() {
+  if (captchaBusy) return;
+  clickPoints = [];
+  renderCaptchaMarkers();
+}
+
+function applyCaptchaModeUI() {
+  const stageEl = document.getElementById('captchaStage');
+  const clickCtl = document.getElementById('captchaClickControls');
+  const textRow = document.getElementById('captchaTextRow');
+  const textFallback = document.getElementById('captchaTextFallback');
+  stageEl.classList.toggle('clickable', captchaClickMode);
+  clickCtl.classList.toggle('hidden', !captchaClickMode);
+  textRow.classList.toggle('hidden', captchaClickMode);
+  textFallback.classList.toggle('hidden', !captchaClickMode);
+  renderCaptchaMarkers();
+}
+
+function initCaptchaHandlers() {
+  const img = document.getElementById('captchaImg');
+  img.addEventListener('load', () => {
+    captchaLoadedAt = Date.now();
+    captchaClickMode = (currentBackend === 'atrust' && img.naturalHeight >= 120);
+    applyCaptchaModeUI();
+  });
+  img.addEventListener('click', async (ev) => {
+    if (!captchaClickMode || captchaBusy || !img.naturalWidth || !img.naturalHeight) return;
+    if (captchaLoadedAt && (Date.now() - captchaLoadedAt > 58000)) {
+      updateClickHint('验证码已超时，正在自动刷新...');
+      await fetchCaptcha();
+      return;
+    }
+    const rect = img.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const x = Math.max(0, Math.min(img.naturalWidth - 1, Math.round((ev.clientX - rect.left) * (img.naturalWidth / rect.width))));
+    const y = Math.max(0, Math.min(img.naturalHeight - 1, Math.round((ev.clientY - rect.top) * (img.naturalHeight / rect.height))));
+    const bottomH = Math.round(32 * (img.naturalHeight / 192));
+    if (y >= img.naturalHeight - bottomH) return;
+    if (clickPoints.length >= 3) return;
+    clickPoints.push([x, y]);
+    renderCaptchaMarkers();
+    if (clickPoints.length === 3) {
+      captchaBusy = true;
+      updateClickHint('正在提交验证...');
+      try {
+        const payload = JSON.stringify({
+          coordinates: clickPoints,
+          width: img.naturalWidth,
+          height: img.naturalHeight,
+        });
+        render(await api('/api/captcha/verify', 'POST', { code: payload }));
+      } catch (e) {
+        console.error(e);
+        clickPoints = [];
+        renderCaptchaMarkers();
+      } finally {
+        captchaBusy = false;
+      }
+    }
+  });
+}
+
 function render(s) {
+  currentBackend = s.backend || 'atrust';
   const badge = document.getElementById('stageBadge');
   badge.textContent = s.stage;
   badge.className = 'badge ' + (
@@ -347,19 +526,51 @@ function render(s) {
 
   document.getElementById('phoneHint').textContent = s.phone_hint || '请点击“发送短信验证码”';
 
+  const stageEl = document.getElementById('captchaStage');
   const img = document.getElementById('captchaImg');
   const raw = document.getElementById('captchaRaw');
-  if (s.captcha_b64 && s.captcha_mime && s.captcha_mime.startsWith('image/')) {
-    img.src = `data:${s.captcha_mime};base64,${s.captcha_b64}`;
-    img.classList.remove('hidden');
-    raw.classList.add('hidden');
-  } else if (s.captcha_b64) {
+  if (s.stage !== 'need_captcha') {
+    lastCaptchaB64 = '';
+    clickPoints = [];
+    captchaBusy = false;
+    captchaClickMode = false;
+    autoRefreshedStaleCaptcha = false;
+    stageEl.classList.add('hidden');
     img.classList.add('hidden');
-    raw.textContent = s.captcha_b64;
-    raw.classList.remove('hidden');
+    raw.classList.add('hidden');
+    renderCaptchaMarkers();
   } else {
-    img.classList.add('hidden');
-    raw.classList.add('hidden');
+    const b64 = s.captcha_b64 || '';
+    if (b64 !== lastCaptchaB64) {
+      lastCaptchaB64 = b64;
+      clickPoints = [];
+      captchaBusy = false;
+      renderCaptchaMarkers();
+      if (b64 && s.captcha_mime && s.captcha_mime.startsWith('image/')) {
+        img.src = `data:${s.captcha_mime};base64,${b64}`;
+        stageEl.classList.remove('hidden');
+        img.classList.remove('hidden');
+        raw.classList.add('hidden');
+      } else if (b64) {
+        captchaClickMode = false;
+        applyCaptchaModeUI();
+        stageEl.classList.add('hidden');
+        img.classList.add('hidden');
+        raw.textContent = b64;
+        raw.classList.remove('hidden');
+      } else {
+        captchaClickMode = false;
+        applyCaptchaModeUI();
+        stageEl.classList.add('hidden');
+        img.classList.add('hidden');
+        raw.classList.add('hidden');
+      }
+    }
+    const capTs = getCaptchaTimestamp(s);
+    if (b64 && !autoRefreshedStaleCaptcha && capTs && ((Date.now() / 1000) - capTs > 45)) {
+      autoRefreshedStaleCaptcha = true;
+      fetchCaptcha().catch(console.error);
+    }
   }
 
   if (s.novnc_url) {
@@ -380,9 +591,18 @@ async function doLogin() {
   }));
 }
 async function doLogout() { render(await api('/api/logout', 'POST', {})); }
-async function fetchCaptcha() { render(await api('/api/captcha/fetch', 'POST', {})); }
+async function fetchCaptcha() {
+  clickPoints = [];
+  captchaBusy = false;
+  autoRefreshedStaleCaptcha = true;
+  renderCaptchaMarkers();
+  render(await api('/api/captcha/fetch', 'POST', {}));
+}
 async function verifyCaptcha() {
   render(await api('/api/captcha/verify', 'POST', { code: document.getElementById('captchaInput').value.trim() }));
+}
+async function verifyCaptchaFallback() {
+  render(await api('/api/captcha/verify', 'POST', { code: document.getElementById('captchaFallbackInput').value.trim() }));
 }
 async function sendSms() { render(await api('/api/sms/send', 'POST', {})); }
 async function verifySms() {
@@ -404,6 +624,7 @@ function toggleNovnc() {
   if (!f.classList.contains('hidden') && url && url !== '#') f.src = url;
 }
 
+initCaptchaHandlers();
 refreshStatus();
 setInterval(refreshStatus, 2000);
 </script>
