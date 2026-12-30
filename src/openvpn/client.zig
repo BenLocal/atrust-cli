@@ -28,6 +28,18 @@ fn pathExists(allocator: std.mem.Allocator, path: []const u8) bool {
     return c_api.c.access(path_z.ptr, 0) == 0;
 }
 
+fn randomToken(allocator: std.mem.Allocator) ![]u8 {
+    var raw: [16]u8 = undefined;
+    try c_api.fillRandom(&raw);
+    const hex_chars = "0123456789abcdef";
+    var hex: [32]u8 = undefined;
+    for (raw, 0..) |byte, i| {
+        hex[i * 2] = hex_chars[byte >> 4];
+        hex[i * 2 + 1] = hex_chars[byte & 0x0f];
+    }
+    return allocator.dupe(u8, &hex);
+}
+
 fn writeFileFd(fd: c_int, data: []const u8) !void {
     var offset: usize = 0;
     while (offset < data.len) {
@@ -92,6 +104,7 @@ pub const OpenVpn = struct {
     allocator: std.mem.Allocator,
     io_threaded: std.Io.Threaded,
     options: Options,
+    runtime_token: []u8,
     child: ?std.process.Child = null,
     management_path: []u8,
     credentials_path: ?[]u8 = null,
@@ -104,15 +117,18 @@ pub const OpenVpn = struct {
         if (!pathExists(allocator, options.config_path)) return error.OpenVpnConfigNotFound;
         var io_threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
         errdefer io_threaded.deinit();
+        const runtime_token = try randomToken(allocator);
+        errdefer allocator.free(runtime_token);
         const management_path = if (options.management_socket) |path|
             try allocator.dupe(u8, path)
         else
-            try std.fmt.allocPrint(allocator, "/tmp/atrust-cli-openvpn-{d}.sock", .{c_api.c.getpid()});
+            try std.fmt.allocPrint(allocator, "/tmp/atrust-cli-openvpn-{s}.sock", .{runtime_token});
         errdefer allocator.free(management_path);
         return .{
             .allocator = allocator,
             .io_threaded = io_threaded,
             .options = options,
+            .runtime_token = runtime_token,
             .management_path = management_path,
             .last_state = try allocator.dupe(u8, "DISCONNECTED"),
         };
@@ -128,6 +144,7 @@ pub const OpenVpn = struct {
         unlinkPath(self.allocator, self.management_path);
         self.allocator.free(self.management_path);
         self.allocator.free(self.last_state);
+        self.allocator.free(self.runtime_token);
         self.io_threaded.deinit();
     }
 
@@ -138,6 +155,7 @@ pub const OpenVpn = struct {
 
     pub fn queryStatus(self: *OpenVpn, allocator: std.mem.Allocator, _: []const u8) !types.StatusSnapshot {
         _ = allocator;
+        _ = self.reapExited();
         if (self.child == null) {
             self.connected = false;
             self.tunnel_status = 0;
@@ -153,6 +171,7 @@ pub const OpenVpn = struct {
     }
 
     pub fn keepalive(self: *OpenVpn, _: std.mem.Allocator) !bool {
+        _ = self.reapExited();
         if (self.child == null) return false;
         self.refreshState();
         return self.connected;
@@ -254,7 +273,7 @@ pub const OpenVpn = struct {
             return error.InvalidCredentials;
         }
         if (self.credentials_path == null) {
-            self.credentials_path = try std.fmt.allocPrint(self.allocator, "/tmp/atrust-cli-openvpn-{d}.auth", .{c_api.c.getpid()});
+            self.credentials_path = try std.fmt.allocPrint(self.allocator, "/tmp/atrust-cli-openvpn-{s}.auth", .{self.runtime_token});
             errdefer {
                 self.allocator.free(self.credentials_path.?);
                 self.credentials_path = null;
@@ -317,9 +336,17 @@ pub const OpenVpn = struct {
             return;
         };
         defer mgmt.deinit();
-        mgmt.write("state\n") catch return;
+        mgmt.write("state\n") catch {
+            self.connected = false;
+            self.tunnel_status = 0;
+            return;
+        };
         var buf: [4096]u8 = undefined;
-        const n = mgmt.read(&buf) catch return;
+        const n = mgmt.read(&buf) catch {
+            self.connected = false;
+            self.tunnel_status = 0;
+            return;
+        };
         if (n > 0) self.parseManagementState(buf[0..n]);
     }
 
@@ -331,8 +358,9 @@ pub const OpenVpn = struct {
             var fields = std.mem.splitScalar(u8, line[0..end], ',');
             _ = fields.next();
             const state = fields.next() orelse continue;
+            const next_state = self.allocator.dupe(u8, state) catch continue;
             self.allocator.free(self.last_state);
-            self.last_state = self.allocator.dupe(u8, state) catch self.last_state;
+            self.last_state = next_state;
             if (std.mem.eql(u8, state, "CONNECTED")) {
                 self.connected = true;
                 self.tunnel_status = 2;
@@ -344,12 +372,13 @@ pub const OpenVpn = struct {
     }
 
     fn stop(self: *OpenVpn) void {
+        _ = self.reapExited();
         if (self.child) |*child| {
             if (Management.connect(self.management_path, 500)) |mgmt_value| {
                 var mgmt = mgmt_value;
                 defer mgmt.deinit();
                 mgmt.write("signal SIGTERM\n") catch {};
-                c_api.sleepMs(200);
+                c_api.sleepMs(2_000);
             } else |_| {}
             child.kill(self.io_threaded.io());
             self.child = null;
@@ -357,6 +386,23 @@ pub const OpenVpn = struct {
         self.connected = false;
         self.tunnel_status = 0;
         unlinkPath(self.allocator, self.management_path);
+    }
+
+    fn reapExited(self: *OpenVpn) bool {
+        const child = &(self.child orelse return false);
+        const pid = child.id orelse {
+            self.child = null;
+            return true;
+        };
+        var status: c_int = 0;
+        if (c_api.c.waitpid(pid, &status, c_api.c.W.NOHANG) == pid) {
+            child.id = null;
+            self.child = null;
+            self.connected = false;
+            self.tunnel_status = 0;
+            return true;
+        }
+        return false;
     }
 };
 
@@ -369,12 +415,14 @@ test "parseManagementState tracks OpenVPN connection states" {
         .allocator = std.testing.allocator,
         .io_threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing }),
         .options = .{ .config_path = "/tmp/client.ovpn" },
+        .runtime_token = try std.testing.allocator.dupe(u8, "test-token"),
         .management_path = try std.testing.allocator.dupe(u8, "/tmp/test-openvpn.sock"),
         .last_state = try std.testing.allocator.dupe(u8, "DISCONNECTED"),
     };
     defer {
         std.testing.allocator.free(vpn.management_path);
         std.testing.allocator.free(vpn.last_state);
+        std.testing.allocator.free(vpn.runtime_token);
         vpn.io_threaded.deinit();
     }
     vpn.parseManagementState(">STATE:1,ASSIGN_IP,10.0.0.2,server,\n");
