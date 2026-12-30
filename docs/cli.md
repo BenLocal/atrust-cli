@@ -18,7 +18,27 @@
 ./zig-out/bin/atrust-cli serve --help
 ```
 
-常用环境变量包括 `ATRUST_BACKEND`、`ATRUST_SERVER`、`ATRUST_USERNAME`、`ATRUST_PASSWORD`、`ATRUST_WEB_TOKEN`、`ATRUST_CORE_PORT`、`ECAGENT_PORT` 和 `QAX_CONTROL_PORT`。敏感值放在未提交的 `.env` 中。
+常用环境变量包括 `ATRUST_BACKEND`、`ATRUST_SERVER`、`ATRUST_USERNAME`、`ATRUST_PASSWORD`、`ATRUST_WEB_TOKEN`、`ATRUST_CORE_PORT`、`ECAGENT_PORT`、`QAX_CONTROL_PORT`、`OPENVPN_CONFIG` 和 `OPENVPN_BIN`。敏感值放在未提交的 `.env` 中。
+
+## OpenVPN 后端
+
+OpenVPN 后端启动并管理一个本机 OpenVPN 客户端进程。配置文件中的证书、私钥和远端地址由 OpenVPN 负责处理，用户名和密码可以通过 CLI 或环境变量提供。
+
+```bash
+./zig-out/bin/atrust-cli serve \
+  --backend openvpn \
+  --openvpn-config /etc/openvpn/client/work.ovpn \
+  --username alice \
+  --password 'secret'
+```
+
+OpenVPN 需要访问 `/dev/net/tun` 和网络管理权限。容器部署可以把 `.ovpn` 文件放到 `docker/openvpn/`，然后执行：
+
+```bash
+docker compose -f docker/docker-compose.yml --profile openvpn up -d --build
+```
+
+OpenVPN 的 management socket 默认是本地 Unix socket，路径可以通过 `OPENVPN_MANAGEMENT_SOCKET` 指定。第一版支持普通用户名密码认证，OTP、`static-challenge` 和硬件令牌需要后续适配。
 
 ## 代理示例
 

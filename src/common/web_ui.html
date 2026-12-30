@@ -208,7 +208,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1 class="title">aTrust / EasyConnect / QAX CLI 控制台</h1>
+      <h1 class="title">aTrust / EasyConnect / QAX / OpenVPN CLI 控制台</h1>
       <div class="kv">后端: <strong id="backendName">-</strong> · 组件: <strong id="cssdkVersion">-</strong> · 模式: <strong id="sdkMode">-</strong></div>
     </div>
     <span id="stageBadge" class="badge">加载中...</span>
@@ -500,13 +500,15 @@ function render(s) {
   );
   document.getElementById('backendName').textContent =
     s.backend === 'easyconnect' ? 'EasyConnect' :
-    (s.backend === 'qax' ? 'QAX (奇安信)' : 'aTrust');
+    (s.backend === 'qax' ? 'QAX (奇安信)' :
+      (s.backend === 'openvpn' ? 'OpenVPN' : 'aTrust'));
   document.getElementById('cssdkVersion').textContent = s.cssdk_version || '-';
   document.getElementById('sdkMode').textContent = s.mock_sdk
     ? 'MOCK (--mock-sdk)'
     : (s.backend === 'easyconnect'
       ? 'REAL ECAgent HTTPS'
-      : (s.backend === 'qax' ? 'REAL vpncore HTTP' : 'REAL aTrustCore HTTPS'));
+      : (s.backend === 'qax' ? 'REAL vpncore HTTP' :
+        (s.backend === 'openvpn' ? 'REAL OpenVPN management' : 'REAL aTrustCore HTTPS')));
   document.getElementById('stageText').textContent = s.stage;
   document.getElementById('userStatus').textContent = s.user_status;
   document.getElementById('tunnelStatus').textContent = s.tunnel_status;

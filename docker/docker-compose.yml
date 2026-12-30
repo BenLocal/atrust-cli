@@ -96,6 +96,37 @@ services:
     volumes:
       - ./packages/qax:/opt/packages:ro
 
+  openvpn:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: openvpn
+    container_name: openvpn-cli
+    profiles: ["openvpn"]
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      ATRUST_BACKEND: "openvpn"
+      OPENVPN_CONFIG: "/etc/openvpn/client/client.ovpn"
+      ATRUST_WEB_LISTEN: "0.0.0.0"
+      ATRUST_WEB_PORT: "8080"
+      ATRUST_SOCKS_LISTEN: "0.0.0.0"
+      ATRUST_SOCKS_PORT: "1080"
+      ATRUST_HTTP_PROXY_LISTEN: "0.0.0.0"
+      ATRUST_HTTP_PROXY_PORT: "8118"
+    ports:
+      - "127.0.0.1:${ATRUST_WEB_PORT:-8080}:8080"
+      - "127.0.0.1:${ATRUST_SOCKS_PORT:-1080}:1080"
+      - "127.0.0.1:${ATRUST_HTTP_PROXY_PORT:-8118}:8118"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./openvpn:/etc/openvpn/client:ro
+
 volumes:
   atrust-config:
   easyconnect-config:

@@ -210,3 +210,43 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/atrust-entrypoint.sh"]
 CMD []
+
+
+FROM ubuntu:22.04 AS openvpn
+
+LABEL org.opencontainers.image.source="https://github.com/BenLocal/atrust-cli" \
+      org.opencontainers.image.description="Headless OpenVPN CLI, Web UI, and SOCKS5/HTTP proxy" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    iproute2 \
+    openvpn \
+    procps \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/zig-out/bin/atrust-cli /usr/local/bin/atrust-cli
+COPY docker/entrypoint-openvpn.sh /usr/local/bin/atrust-entrypoint.sh
+
+RUN chmod +x /usr/local/bin/atrust-cli /usr/local/bin/atrust-entrypoint.sh \
+    && mkdir -p /etc/openvpn/client
+
+ENV ATRUST_BACKEND=openvpn \
+    OPENVPN_CONFIG=/etc/openvpn/client/client.ovpn \
+    ATRUST_WEB_LISTEN=0.0.0.0 \
+    ATRUST_WEB_PORT=8080 \
+    ATRUST_SOCKS_LISTEN=0.0.0.0 \
+    ATRUST_SOCKS_PORT=1080 \
+    ATRUST_HTTP_PROXY_LISTEN=0.0.0.0 \
+    ATRUST_HTTP_PROXY_PORT=8118
+
+EXPOSE 8080 1080 8118
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${ATRUST_WEB_PORT:-8080}/healthz" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/atrust-entrypoint.sh"]
+CMD []

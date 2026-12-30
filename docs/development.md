@@ -13,8 +13,8 @@ zig fmt --check src/ build.zig build.zig.zon
 构建产物为 `zig-out/bin/atrust-cli`。Shell 脚本修改后运行：
 
 ```bash
-bash -n docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/reclaim-sts.sh
-shellcheck -S error docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/reclaim-sts.sh
+bash -n docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/entrypoint-openvpn.sh docker/reclaim-sts.sh
+shellcheck -S error docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/entrypoint-openvpn.sh docker/reclaim-sts.sh
 ```
 
 ## Mock 测试
@@ -36,4 +36,4 @@ export ATRUST_API=http://127.0.0.1:18080
 ./zig-out/bin/atrust-cli sms 123456
 ```
 
-用户名包含 `captcha`、`totp`、`radius`、`sso` 或 `qr` 时，Mock 会分别触发对应认证阶段。也可以把 `--backend` 改为 `easyconnect` 或 `qax`。
+用户名包含 `captcha`、`totp`、`radius`、`sso` 或 `qr` 时，Mock 会分别触发对应认证阶段。也可以把 `--backend` 改为 `easyconnect`、`qax` 或 `openvpn`。OpenVPN 后端需要真实 `.ovpn` 配置，不能使用 `--mock-sdk`。

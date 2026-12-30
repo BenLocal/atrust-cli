@@ -3,6 +3,7 @@ const c_api = @import("c_api.zig");
 const types = @import("types.zig");
 const atrust_mod = @import("../atrust/client.zig");
 const qax_mod = @import("../qax/client.zig");
+const openvpn_mod = @import("../openvpn/client.zig");
 const backend_mod = @import("../backend.zig");
 const proxy_mod = @import("proxy.zig");
 const tls_http = @import("tls_http.zig");
@@ -52,6 +53,7 @@ pub const Config = struct {
     core_port: u16 = atrust_mod.DEFAULT_CORE_PORT,
     ecagent_port: u16 = 54530,
     qax: qax_mod.Options = .{},
+    openvpn: openvpn_mod.Options = .{},
     mock_sdk: bool = false,
     allow_proxy_without_vpn: bool = false,
     web_token: ?[]const u8 = null,
@@ -137,6 +139,7 @@ pub const AppState = struct {
             cfg.core_port,
             cfg.ecagent_port,
             cfg.qax,
+            cfg.openvpn,
             cfg.state_dir,
         );
         errdefer backend.deinit(allocator);

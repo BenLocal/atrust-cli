@@ -3,6 +3,7 @@ const c_api = @import("common/c_api.zig");
 const atrust_mod = @import("atrust/client.zig");
 const ec_mod = @import("easyconnect/client.zig");
 const qax_mod = @import("qax/client.zig");
+const openvpn_mod = @import("openvpn/client.zig");
 const backend_mod = @import("backend.zig");
 const state_mod = @import("common/state.zig");
 const proxy_mod = @import("common/proxy.zig");
@@ -169,17 +170,26 @@ fn parseQaxOptionsEnv(env: *const EnvLookup) qax_mod.Options {
     };
 }
 
+fn parseOpenVpnOptionsEnv(env: *const EnvLookup) openvpn_mod.Options {
+    return .{
+        .config_path = envOr(env, "OPENVPN_CONFIG", ""),
+        .binary = envOr(env, "OPENVPN_BIN", openvpn_mod.DEFAULT_OPENVPN_BIN),
+        .management_socket = envOrNull(env, "OPENVPN_MANAGEMENT_SOCKET"),
+    };
+}
+
 fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []const u8) !void {
     var backend_kind = parseBackendKindEnv(env);
     var core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch atrust_mod.DEFAULT_CORE_PORT;
     var ecagent_port = std.fmt.parseInt(u16, envOr(env, "ECAGENT_PORT", "54530"), 10) catch ec_mod.DEFAULT_ECAGENT_PORT;
     var qax_opts = parseQaxOptionsEnv(env);
+    var openvpn_opts = parseOpenVpnOptionsEnv(env);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--backend") and i + 1 < args.len) {
             i += 1;
             backend_kind = backend_mod.BackendKind.fromName(args[i]) orelse {
-                c_api.printErr(alloc, "Unknown backend: {s} (expected atrust, easyconnect, or qax)\n", .{args[i]});
+                c_api.printErr(alloc, "Unknown backend: {s} (expected atrust, easyconnect, qax, or openvpn)\n", .{args[i]});
                 std.process.exit(2);
             };
         } else if (std.mem.eql(u8, args[i], "--core-port") and i + 1 < args.len) {
@@ -196,6 +206,15 @@ fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []
         } else if (std.mem.eql(u8, args[i], "--qax-proxy-port") and i + 1 < args.len) {
             i += 1;
             qax_opts.proxy_port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--openvpn-config") and i + 1 < args.len) {
+            i += 1;
+            openvpn_opts.config_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--openvpn-bin") and i + 1 < args.len) {
+            i += 1;
+            openvpn_opts.binary = args[i];
+        } else if (std.mem.eql(u8, args[i], "--openvpn-management-socket") and i + 1 < args.len) {
+            i += 1;
+            openvpn_opts.management_socket = args[i];
         } else {
             c_api.printErr(alloc, "Unknown option: {s}\n", .{args[i]});
             std.process.exit(2);
@@ -215,6 +234,17 @@ fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []
             c_api.printErr(alloc, "sdk-check failed for qax (control port {d}): {s}\n", .{ qax_opts.control_port, @errorName(err) });
             std.process.exit(1);
         },
+        .openvpn => blk: {
+            if (openvpn_opts.config_path.len == 0) {
+                c_api.printErr(alloc, "sdk-check failed for openvpn: config is not set\n", .{});
+                std.process.exit(1);
+            }
+            if (!openvpn_mod.configExists(alloc, openvpn_opts.config_path)) {
+                c_api.printErr(alloc, "sdk-check failed for openvpn: config cannot be read\n", .{});
+                std.process.exit(1);
+            }
+            break :blk try alloc.dupe(u8, "openvpn backend ready");
+        },
     };
     defer alloc.free(msg);
     c_api.printOut(alloc, "{s}\n", .{msg});
@@ -233,6 +263,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         .core_port = std.fmt.parseInt(u16, envOr(env, "ATRUST_CORE_PORT", "54630"), 10) catch atrust_mod.DEFAULT_CORE_PORT,
         .ecagent_port = std.fmt.parseInt(u16, envOr(env, "ECAGENT_PORT", "54530"), 10) catch ec_mod.DEFAULT_ECAGENT_PORT,
         .qax = parseQaxOptionsEnv(env),
+        .openvpn = parseOpenVpnOptionsEnv(env),
         .mock_sdk = std.mem.eql(u8, envOr(env, "ATRUST_MOCK_SDK", "0"), "1"),
         .allow_proxy_without_vpn = std.mem.eql(u8, envOr(env, "ATRUST_ALLOW_PROXY_WITHOUT_VPN", "0"), "1"),
         .web_token = envOrNull(env, "ATRUST_WEB_TOKEN"),
@@ -258,7 +289,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         if (std.mem.eql(u8, a, "--backend") and i + 1 < args.len) {
             i += 1;
             cfg.backend = backend_mod.BackendKind.fromName(args[i]) orelse {
-                c_api.printErr(alloc, "Unknown backend: {s} (expected atrust, easyconnect, or qax)\n", .{args[i]});
+                c_api.printErr(alloc, "Unknown backend: {s} (expected atrust, easyconnect, qax, or openvpn)\n", .{args[i]});
                 std.process.exit(2);
             };
         } else if (std.mem.eql(u8, a, "--server") and i + 1 < args.len) {
@@ -296,6 +327,15 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         } else if (std.mem.eql(u8, a, "--qax-proxy-port") and i + 1 < args.len) {
             i += 1;
             cfg.qax.proxy_port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--openvpn-config") and i + 1 < args.len) {
+            i += 1;
+            cfg.openvpn.config_path = args[i];
+        } else if (std.mem.eql(u8, a, "--openvpn-bin") and i + 1 < args.len) {
+            i += 1;
+            cfg.openvpn.binary = args[i];
+        } else if (std.mem.eql(u8, a, "--openvpn-management-socket") and i + 1 < args.len) {
+            i += 1;
+            cfg.openvpn.management_socket = if (args[i].len > 0) args[i] else null;
         } else if (std.mem.eql(u8, a, "--qax-auth-id") and i + 1 < args.len) {
             i += 1;
             cfg.qax.auth_id = try std.fmt.parseInt(u32, args[i], 10);
@@ -342,6 +382,10 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         }
     }
 
+    if (cfg.backend == .openvpn and cfg.server.len == 0) {
+        cfg.server = cfg.openvpn.config_path;
+    }
+
     var state = try state_mod.AppState.init(alloc, cfg);
     var state_cleaned = false;
     errdefer if (!state_cleaned) state.deinit();
@@ -374,6 +418,7 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
         .easyconnect => "ECAgent HTTPS",
         .qax => "vpncore HTTP",
         .atrust => "aTrustCore HTTPS",
+        .openvpn => "OpenVPN management",
     };
 
     c_api.printOut(
@@ -847,7 +892,7 @@ fn printReadableStatus(alloc: std.mem.Allocator, api_url: []const u8, json_body:
 
 fn printHelp() void {
     c_api.writeOut(
-        \\atrust-cli — aTrust / EasyConnect / QAX headless CLI + Web UI + SOCKS5/HTTP proxy (Zig)
+        \\atrust-cli — aTrust / EasyConnect / QAX / OpenVPN headless CLI + Web UI + SOCKS5/HTTP proxy (Zig)
         \\
         \\Usage:
         \\  atrust-cli serve [options]       Start daemon (Web UI + SOCKS5 + HTTP proxy)
@@ -862,7 +907,7 @@ fn printHelp() void {
         \\  atrust-cli sdk-check [--backend ...] [--core-port ...] [--ecagent-port ...] [--qax-control-port ...]
         \\
         \\Serve options:
-        \\  --backend <atrust|easyconnect|qax> VPN backend (default atrust, or ATRUST_BACKEND)
+        \\  --backend <atrust|easyconnect|qax|openvpn> VPN backend (default atrust, or ATRUST_BACKEND)
         \\  --server <url>                   Portal URL (or ATRUST_SERVER)
         \\  --username <user>                Auto-login username (or ATRUST_USERNAME)
         \\  --password <pass>                Auto-login password (or ATRUST_PASSWORD)
@@ -876,6 +921,9 @@ fn printHelp() void {
         \\  --qax-auth-id <n>                QAX SA auth_id (default 1)
         \\  --qax-auth-sub-id <n>            QAX SA auth_sub_id (default 1)
         \\  --qax-auth-sub-type <n>          QAX SA auth_sub_type (default 0)
+        \\  --openvpn-config <path>          OpenVPN client profile (or OPENVPN_CONFIG)
+        \\  --openvpn-bin <path>             OpenVPN executable (or OPENVPN_BIN)
+        \\  --openvpn-management-socket <path>  OpenVPN management Unix socket
         \\  --mock-sdk                       Run in mock mode (safe for local testing)
         \\  --web-token <secret>             Protect /api/* with X-Auth-Token / Bearer
         \\  --novnc-url <url>                Optional noVNC URL shown on need_human
@@ -928,5 +976,6 @@ test {
     _ = @import("atrust/client.zig");
     _ = @import("easyconnect/client.zig");
     _ = @import("qax/client.zig");
+    _ = @import("openvpn/client.zig");
     _ = @import("backend.zig");
 }

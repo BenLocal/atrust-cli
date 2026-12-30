@@ -7,3 +7,6 @@ zig-pkg/
 atrust-runtime/
 *.log
 *.tmp
+docker/openvpn/*.ovpn
+docker/openvpn/*.conf
+docker/openvpn/*auth*
