@@ -1,6 +1,9 @@
 const std = @import("std");
 const c_api = @import("c_api.zig");
 
+const DEFAULT_HTTP_TIMEOUT_MS: i32 = 15_000;
+const LOGIN_HTTP_TIMEOUT_MS: i32 = 90_000;
+
 pub const Endpoint = struct {
     host: []const u8,
     port: u16,
@@ -47,7 +50,13 @@ pub fn request(
     const ep = try parseEndpoint(api_url);
     const fd = try c_api.connectTcp(ep.host, ep.port, 10_000);
     defer c_api.closeFd(fd);
-    c_api.setSocketTimeouts(fd, 15_000);
+    c_api.setSocketTimeouts(
+        fd,
+        if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/login"))
+            LOGIN_HTTP_TIMEOUT_MS
+        else
+            DEFAULT_HTTP_TIMEOUT_MS,
+    );
 
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(allocator);

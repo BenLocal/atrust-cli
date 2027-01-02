@@ -4,6 +4,8 @@ const state_mod = @import("state.zig");
 
 const WEB_UI_HTML = @embedFile("web_ui.html");
 pub const MAX_WEB_CLIENTS: usize = 64;
+const DEFAULT_HTTP_TIMEOUT_MS: i32 = 15_000;
+const LOGIN_HTTP_TIMEOUT_MS: i32 = 90_000;
 
 pub const WebServer = struct {
     allocator: std.mem.Allocator,
@@ -88,7 +90,7 @@ fn acceptLoop(srv: *WebServer) void {
 fn handleClient(srv: *WebServer, fd: c_int) void {
     defer _ = srv.active_clients.fetchSub(1, .acq_rel);
     defer c_api.closeFd(fd);
-    c_api.setSocketTimeouts(fd, 15_000);
+    c_api.setSocketTimeouts(fd, DEFAULT_HTTP_TIMEOUT_MS);
 
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(srv.allocator);
@@ -149,6 +151,9 @@ fn handleClient(srv: *WebServer, fd: c_int) void {
         }
     }
 
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/login")) {
+        c_api.setSocketTimeouts(fd, LOGIN_HTTP_TIMEOUT_MS);
+    }
     routeApi(srv, fd, method, path, query, body);
 }
 
