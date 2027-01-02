@@ -43,8 +43,8 @@ jobs:
 
       - name: Lint entrypoint shell scripts
         run: |
-          bash -n docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/reclaim-sts.sh
-          shellcheck -S error docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/reclaim-sts.sh
+          bash -n docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/entrypoint-openvpn.sh docker/reclaim-sts.sh
+          shellcheck -S error docker/entrypoint-atrust.sh docker/entrypoint-easyconnect.sh docker/entrypoint-qax.sh docker/entrypoint-openvpn.sh docker/reclaim-sts.sh
 
       - name: End-to-end mock smoke tests (atrust, easyconnect & qax)
         run: |
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [atrust, easyconnect, qax]
+        variant: [atrust, easyconnect, qax, openvpn]
 
     steps:
       - name: Checkout repository
@@ -138,6 +138,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.variant }}
 
       - name: Run container mock smoke test
+        if: matrix.variant != 'openvpn'
         run: |
           set -euo pipefail
           NAME="ci-atrust-mock-${{ matrix.variant }}"

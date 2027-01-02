@@ -16,12 +16,11 @@ cleanup() {
             kill "$pid" 2>/dev/null || true
         fi
     done
-    pkill -x vpncore 2>/dev/null || true
-    pkill -f "$VPNCORE" 2>/dev/null || true
 }
 
 vpncore_alive() {
-    { [ -n "${VPNCORE_PID:-}" ] && kill -0 "$VPNCORE_PID" 2>/dev/null; } || pgrep -x vpncore >/dev/null 2>&1
+    [ -n "${VPNCORE_PID:-}" ] || return 1
+    kill -0 "$VPNCORE_PID" 2>/dev/null
 }
 trap cleanup EXIT INT TERM
 

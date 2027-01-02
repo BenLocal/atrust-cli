@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [atrust, easyconnect, qax]
+        variant: [atrust, easyconnect, qax, openvpn]
 
     steps:
       - name: Checkout repository
@@ -161,6 +161,10 @@ jobs:
           # QiAnXin (QAX) VPN image (lightweight headless)
           docker pull "${IMAGE}/qax:${VER}"
           docker pull "${IMAGE}/qax:latest"
+
+          # OpenVPN image (managed client and local proxy)
+          docker pull "${IMAGE}/openvpn:${VER}"
+          docker pull "${IMAGE}/openvpn:latest"
           \`\`\`
           EOF
 

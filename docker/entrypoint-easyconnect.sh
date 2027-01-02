@@ -12,15 +12,12 @@ cleanup() {
             kill "$pid" 2>/dev/null || true
         fi
     done
-    pkill -x svpnservice 2>/dev/null || true
-    pkill -x CSClient 2>/dev/null || true
-    pkill -x ECAgent 2>/dev/null || true
 }
 
 proc_alive() {
-    local name="$1"
     local pid="${2:-}"
-    { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || pgrep -x "$name" >/dev/null 2>&1
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null
 }
 trap cleanup EXIT INT TERM
 

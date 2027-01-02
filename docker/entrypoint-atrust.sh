@@ -12,14 +12,12 @@ cleanup() {
             kill "$pid" 2>/dev/null || true
         fi
     done
-    pkill -x aTrustXtunnel-64 2>/dev/null || true
-    pkill -x aTrustAgent 2>/dev/null || true
 }
 
 proc_alive() {
-    local pattern="$1"
     local pid="${2:-}"
-    { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || pgrep -f "$pattern" >/dev/null 2>&1
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null
 }
 trap cleanup EXIT INT TERM
 
@@ -78,10 +76,10 @@ init_sangfor_runtime_dirs() {
 
 init_sangfor_runtime_dirs
 
-DAEMON_PID=""
-CORE_PID=""
+DAEMON_PID="$(pgrep -f "plugin-daemon" | head -n 1 || true)"
+CORE_PID="$(pgrep -f "aTrustCore" | head -n 1 || true)"
 if [ -x /usr/share/sangfor/aTrust/resources/bin/aTrustAgent ]; then
-    if ! pgrep -f "plugin-daemon" >/dev/null 2>&1; then
+    if [ -z "$DAEMON_PID" ]; then
         echo "[entrypoint] Starting aTrustAgent plugin-daemon..."
         /usr/share/sangfor/aTrust/resources/bin/aTrustAgent --plugin plugin-daemon --plugin-cmd '|' >/var/log/atrust-daemon.log 2>&1 &
         DAEMON_PID=$!
@@ -89,7 +87,7 @@ if [ -x /usr/share/sangfor/aTrust/resources/bin/aTrustAgent ]; then
         sleep 2
     fi
 
-    if ! pgrep -f "aTrustCore" >/dev/null 2>&1; then
+    if [ -z "$CORE_PID" ]; then
         echo "[entrypoint] Starting aTrustCore as sangfor..."
         gosu sangfor /usr/share/sangfor/aTrust/resources/bin/aTrustAgent --plugin plugins/aTrustCore --enable-http --enable-event-center >/var/log/atrust-core.log 2>&1 &
         CORE_PID=$!
