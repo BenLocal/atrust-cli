@@ -989,12 +989,7 @@ pub const AppState = struct {
         const payload = self.buildWebhookPayloadLocked(event, detail) catch return;
         errdefer self.allocator.free(payload);
 
-        const t = std.Thread.spawn(.{}, sendWebhookWorker, .{ self.allocator, &self.active_webhooks, url_copy, payload }) catch {
-            _ = self.active_webhooks.fetchSub(1, .acq_rel);
-            self.allocator.free(url_copy);
-            self.allocator.free(payload);
-            return;
-        };
+        const t = std.Thread.spawn(.{}, sendWebhookWorker, .{ self.allocator, &self.active_webhooks, url_copy, payload }) catch return;
         t.detach();
     }
 
