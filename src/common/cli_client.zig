@@ -31,6 +31,19 @@ pub fn parseEndpoint(raw: []const u8) !Endpoint {
     const authority = if (slash) |i| rest[0..i] else rest;
     const base_path = if (slash) |i| std.mem.trimEnd(u8, rest[i..], "/") else "";
 
+    if (authority.len == 0) return error.InvalidEndpoint;
+    if (authority[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return error.InvalidEndpoint;
+        const host = authority[1..close];
+        if (host.len == 0) return error.InvalidEndpoint;
+        if (close + 1 == authority.len) {
+            return .{ .host = host, .port = 8080, .base_path = base_path };
+        }
+        if (authority[close + 1] != ':') return error.InvalidEndpoint;
+        const port = try std.fmt.parseInt(u16, authority[close + 2 ..], 10);
+        return .{ .host = host, .port = port, .base_path = base_path };
+    }
+
     if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| {
         const host = authority[0..colon];
         const port = try std.fmt.parseInt(u16, authority[colon + 1 ..], 10);
@@ -124,4 +137,9 @@ test "parseEndpoint extracts host port and base path" {
     try std.testing.expectEqualStrings("127.0.0.1", ep.host);
     try std.testing.expectEqual(@as(u16, 18080), ep.port);
     try std.testing.expectEqualStrings("/sub", ep.base_path);
+
+    const ipv6 = try parseEndpoint("http://[::1]:18080/sub/");
+    try std.testing.expectEqualStrings("::1", ipv6.host);
+    try std.testing.expectEqual(@as(u16, 18080), ipv6.port);
+    try std.testing.expectEqualStrings("/sub", ipv6.base_path);
 }

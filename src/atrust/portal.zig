@@ -515,7 +515,12 @@ pub const AtrustPortal = struct {
         const path = (self.cookieFilePath(allocator) catch return) orelse return;
         defer allocator.free(path);
 
-        const raw = c_api.readFileAlloc(allocator, path, 256 * 1024) catch return;
+        const raw = c_api.readFileAlloc(allocator, path, 256 * 1024) catch |err| {
+            if (err != error.FileNotFound) {
+                std.log.err("unable to load aTrust cookies from {s}: {s}", .{ path, @errorName(err) });
+            }
+            return;
+        };
         defer {
             @memset(raw, 0);
             allocator.free(raw);
@@ -553,6 +558,17 @@ pub const AtrustPortal = struct {
 
     pub fn savePersistentCookies(self: *const AtrustPortal, allocator: std.mem.Allocator) void {
         const srv = self.server_url orelse return;
+        if (self.state_dir) |dir_raw| {
+            var dir = std.mem.trim(u8, dir_raw, " \t\r\n");
+            while (dir.len > 1 and dir[dir.len - 1] == '/') {
+                dir = dir[0 .. dir.len - 1];
+            }
+            if (dir.len == 0) return;
+            c_api.ensureDirPath(allocator, dir) catch |err| {
+                std.log.err("unable to create aTrust cookie state directory {s}: {s}", .{ dir, @errorName(err) });
+                return;
+            };
+        }
         const path = (self.cookieFilePath(allocator) catch return) orelse return;
         defer allocator.free(path);
 
@@ -577,7 +593,13 @@ pub const AtrustPortal = struct {
                 out.appendSlice(allocator, line) catch return;
                 out.append(allocator, '\n') catch return;
             }
-        } else |_| {}
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                std.log.err("unable to read existing aTrust cookies at {s}: {s}", .{ path, @errorName(err) });
+                return;
+            },
+        }
 
         for (self.cookies.items) |c_str| {
             const eq = std.mem.indexOfScalar(u8, c_str, '=') orelse continue;
@@ -590,7 +612,9 @@ pub const AtrustPortal = struct {
             out.append(allocator, '\n') catch return;
         }
 
-        c_api.writeFilePrivate(allocator, path, out.items) catch {};
+        c_api.writeFilePrivate(allocator, path, out.items) catch |err| {
+            std.log.err("unable to persist aTrust cookies at {s}: {s}", .{ path, @errorName(err) });
+        };
     }
 
     pub fn buildCookieHeader(self: *const AtrustPortal, allocator: std.mem.Allocator) !?[]u8 {
@@ -1730,4 +1754,27 @@ test "persistent cookies round-trip across AtrustPortal instances and survive se
         defer alloc.free(hdr_after);
         try std.testing.expectEqualStrings("tid=trust-1; tid.sig=sig-1", hdr_after);
     }
+}
+
+test "persistent cookies create a missing nested state directory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/nested/cookies", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+
+    var p1 = try AtrustPortal.init(alloc, DEFAULT_CORE_PORT, dir_path);
+    defer p1.deinit(alloc);
+    p1.server_url = try alloc.dupe(u8, "https://vpn.example.com");
+    try std.testing.expect(try p1.mergeCookies(alloc, &.{"tid=trust-nested"}));
+    p1.savePersistentCookies(alloc);
+
+    var p2 = try AtrustPortal.init(alloc, DEFAULT_CORE_PORT, dir_path);
+    defer p2.deinit(alloc);
+    p2.server_url = try alloc.dupe(u8, "https://vpn.example.com");
+    p2.loadPersistentCookies(alloc);
+    const header = (try p2.buildCookieHeader(alloc)).?;
+    defer alloc.free(header);
+    try std.testing.expectEqualStrings("tid=trust-nested", header);
 }

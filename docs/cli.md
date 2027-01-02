@@ -18,7 +18,7 @@
 ./zig-out/bin/atrust-cli serve --help
 ```
 
-常用环境变量包括 `ATRUST_BACKEND`、`ATRUST_SERVER`、`ATRUST_USERNAME`、`ATRUST_PASSWORD`、`ATRUST_WEB_TOKEN`、`ATRUST_CORE_PORT`、`ECAGENT_PORT`、`QAX_CONTROL_PORT`、`OPENVPN_CONFIG` 和 `OPENVPN_BIN`。敏感值放在未提交的 `.env` 中。
+常用环境变量包括 `ATRUST_BACKEND`、`ATRUST_SERVER`、`ATRUST_USERNAME`、`ATRUST_PASSWORD`、`ATRUST_WEB_TOKEN`、`ATRUST_CORE_PORT`、`ATRUST_STATE_DIR`、`ECAGENT_PORT`、`QAX_CONTROL_PORT`、`OPENVPN_CONFIG` 和 `OPENVPN_BIN`。`ATRUST_STATE_DIR` 用于保存 aTrust 的信任 Cookie，程序会自动创建缺失的目录。原生运行未设置时，默认使用 `XDG_STATE_HOME/atrust-cli`，没有 `XDG_STATE_HOME` 时使用 `~/.local/state/atrust-cli`。Docker 镜像默认使用 `/var/lib/atrust-cli`。敏感值放在未提交的 `.env` 中。
 
 ## OpenVPN 后端
 

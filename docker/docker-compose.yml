@@ -32,6 +32,7 @@ services:
     volumes:
       - ./packages/atrust:/opt/packages:ro
       - atrust-config:/root/.config/sangfor
+      - atrust-state:/var/lib/atrust-cli
 
   easyconnect:
     build:
@@ -129,4 +130,5 @@ services:
 
 volumes:
   atrust-config:
+  atrust-state:
   easyconnect-config:

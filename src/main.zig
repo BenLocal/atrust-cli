@@ -146,6 +146,23 @@ fn envOrNull(env: *const EnvLookup, key: []const u8) ?[]const u8 {
     return if (val.len > 0) val else null;
 }
 
+fn defaultAtrustStateDir(allocator: std.mem.Allocator, env: *const EnvLookup) !?[]u8 {
+    const base_raw = envOrNull(env, "XDG_STATE_HOME") orelse blk: {
+        const home = envOrNull(env, "HOME") orelse return null;
+        break :blk std.fmt.allocPrint(allocator, "{s}/.local/state", .{home}) catch return error.OutOfMemory;
+    };
+    const owns_base = env.get("XDG_STATE_HOME") == null;
+    defer if (owns_base) allocator.free(base_raw);
+
+    var base = std.mem.trim(u8, base_raw, " \t\r\n");
+    while (base.len > 1 and base[base.len - 1] == '/') {
+        base = base[0 .. base.len - 1];
+    }
+    if (base.len == 0) return null;
+    if (std.mem.eql(u8, base, "/")) return try allocator.dupe(u8, "/atrust-cli");
+    return try std.fmt.allocPrint(allocator, "{s}/atrust-cli", .{base});
+}
+
 fn parseBackendKindEnv(env: *const EnvLookup) backend_mod.BackendKind {
     if (env.get("ATRUST_BACKEND")) |v| {
         if (v.len > 0) {
@@ -241,6 +258,10 @@ fn cmdSdkCheck(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []
             }
             if (!openvpn_mod.configExists(alloc, openvpn_opts.config_path)) {
                 c_api.printErr(alloc, "sdk-check failed for openvpn: config cannot be read\n", .{});
+                std.process.exit(1);
+            }
+            if (!openvpn_mod.binaryExists(alloc, openvpn_opts.binary, envOr(env, "PATH", "/usr/local/bin:/usr/bin:/bin"))) {
+                c_api.printErr(alloc, "sdk-check failed for openvpn: executable cannot be found: {s}\n", .{openvpn_opts.binary});
                 std.process.exit(1);
             }
             break :blk try alloc.dupe(u8, "openvpn backend ready");
@@ -384,6 +405,17 @@ fn cmdServe(alloc: std.mem.Allocator, env: *const EnvLookup, args: []const []con
 
     if (cfg.backend == .openvpn and cfg.server.len == 0) {
         cfg.server = cfg.openvpn.config_path;
+    }
+    if (cfg.backend == .openvpn and !openvpn_mod.binaryExists(alloc, cfg.openvpn.binary, envOr(env, "PATH", "/usr/local/bin:/usr/bin:/bin"))) {
+        c_api.printErr(alloc, "OpenVPN executable cannot be found: {s}\n", .{cfg.openvpn.binary});
+        std.process.exit(1);
+    }
+
+    var owned_state_dir: ?[]u8 = null;
+    defer if (owned_state_dir) |dir| alloc.free(dir);
+    if (cfg.backend == .atrust and cfg.state_dir == null) {
+        owned_state_dir = try defaultAtrustStateDir(alloc, env);
+        cfg.state_dir = owned_state_dir;
     }
 
     var state = try state_mod.AppState.init(alloc, cfg);
@@ -942,6 +974,7 @@ test "EnvLookup parses .env lines and preserves process env precedence" {
     defer penv.deinit();
     try penv.put("ATRUST_BACKEND", "atrust");
     try penv.put("ATRUST_EMPTY", "");
+    try penv.put("HOME", "/home/alice");
 
     const content =
         "# comment\n" ++
@@ -962,6 +995,10 @@ test "EnvLookup parses .env lines and preserves process env precedence" {
     try std.testing.expectEqualStrings("from_dotenv", lookup.get("ATRUST_EMPTY").?);
     try std.testing.expect(envOrNull(&lookup, "ATRUST_PASSWORD") == null);
     try std.testing.expect(lookup.get("MISSING_KEY") == null);
+
+    const default_state = (try defaultAtrustStateDir(alloc, &lookup)).?;
+    defer alloc.free(default_state);
+    try std.testing.expectEqualStrings("/home/alice/.local/state/atrust-cli", default_state);
 }
 
 test {

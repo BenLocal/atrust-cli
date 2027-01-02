@@ -28,6 +28,26 @@ fn pathExists(allocator: std.mem.Allocator, path: []const u8) bool {
     return c_api.c.access(path_z.ptr, 0) == 0;
 }
 
+fn executableExists(allocator: std.mem.Allocator, path: []const u8) bool {
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return false;
+    defer allocator.free(path_z);
+    return c_api.c.access(path_z.ptr, 1) == 0;
+}
+
+pub fn binaryExists(allocator: std.mem.Allocator, binary: []const u8, path_env: []const u8) bool {
+    if (binary.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, binary, '/') != null) return executableExists(allocator, binary);
+
+    var paths = std.mem.splitScalar(u8, path_env, ':');
+    while (paths.next()) |dir| {
+        if (dir.len == 0) continue;
+        const candidate = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, binary }) catch return false;
+        defer allocator.free(candidate);
+        if (executableExists(allocator, candidate)) return true;
+    }
+    return false;
+}
+
 fn randomToken(allocator: std.mem.Allocator) ![]u8 {
     var raw: [16]u8 = undefined;
     try c_api.fillRandom(&raw);

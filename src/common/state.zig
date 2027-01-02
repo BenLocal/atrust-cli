@@ -561,13 +561,30 @@ pub const AppState = struct {
             pass_copy = try self.allocator.dupe(u8, self.pending_password);
         }
 
-        var res = try self.backend.loginByPwd(
+        var res = self.backend.loginByPwd(
             self.allocator,
             srv_copy.?,
             user_copy.?,
             pass_copy.?,
             skip_secondary,
-        );
+        ) catch |err| {
+            const msg = std.fmt.allocPrint(self.allocator, "login failed: {s}", .{@errorName(err)}) catch null;
+            self.mutex.lock();
+            self.connected = false;
+            self.last_rc = -1;
+            self.stage = .err;
+            self.syncProxyReadyLocked();
+            if (msg) |m| {
+                defer self.allocator.free(m);
+                self.setSlice(&self.last_message, m);
+                self.appendLogLocked(m);
+            } else {
+                self.setSlice(&self.last_message, "login failed");
+                self.appendLogLocked("login failed");
+            }
+            self.mutex.unlock();
+            return err;
+        };
         defer res.deinit(self.allocator);
 
         var cap_opt = self.fetchCaptchaIfNeeded(&res);

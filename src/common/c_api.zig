@@ -9,6 +9,7 @@ extern "c" fn ferror(stream: *c.FILE) c_int;
 extern "c" fn fseek(stream: *c.FILE, offset: c_long, whence: c_int) c_int;
 extern "c" fn ftell(stream: *c.FILE) c_long;
 extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
+extern "c" fn mkdir(path: [*:0]const u8, mode: c.mode_t) c_int;
 extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
 extern "c" fn unlink(path: [*:0]const u8) c_int;
 const has_darwin_arc4random = builtin.os.tag.isDarwin();
@@ -563,4 +564,30 @@ pub fn writeFilePrivate(allocator: std.mem.Allocator, path: []const u8, data: []
 
     if (chmod(tmp_z.ptr, 0o600) != 0) return error.ChmodFailed;
     if (rename(tmp_z.ptr, path_z.ptr) != 0) return error.RenameFailed;
+}
+
+/// Creates a directory and any missing parents with private permissions.
+/// Existing path components are accepted.
+pub fn ensureDirPath(allocator: std.mem.Allocator, path: []const u8) !void {
+    const trimmed = std.mem.trim(u8, path, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidPath;
+
+    const path_z = try allocator.dupeSentinel(u8, trimmed, 0);
+    defer allocator.free(path_z);
+
+    var idx: usize = if (trimmed[0] == '/') 1 else 0;
+    while (idx <= trimmed.len) {
+        if (idx == trimmed.len or trimmed[idx] == '/') {
+            const saved = path_z[idx];
+            path_z[idx] = 0;
+            if (mkdir(path_z.ptr, @as(c.mode_t, 0o700)) != 0 and errnoVal() != @as(c_int, @intCast(@backingInt(c.E.EXIST)))) {
+                return error.CreateDirFailed;
+            }
+            path_z[idx] = saved;
+            if (idx == trimmed.len) break;
+            while (idx < trimmed.len and trimmed[idx] == '/') : (idx += 1) {}
+        } else {
+            idx += 1;
+        }
+    }
 }
